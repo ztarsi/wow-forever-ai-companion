@@ -195,6 +195,7 @@ end
 function Widget:GetValue() return rawget(self, "value") or 0 end
 function Widget:SetMaxLines(n) self.maxLines = n end
 function Widget:SetWordWrap(v) self.wordWrap = v end
+function Widget:SetTextColor(r, g, b, a) self.color = { r, g, b, a } end
 function Widget:SetRotation(r) self.rotation = r end
 function Widget:SetScrollChild(c) self.scrollChild = c end
 function Widget:SetFrameStrata(s) self.strata = s end
@@ -239,7 +240,7 @@ local MOCK_FIELDS = {}
 for _, k in ipairs({ "kind", "name", "scripts", "events", "shown", "text", "point", "width", "height", "id",
     "parent", "template", "checked", "enabled", "texture", "value", "min", "max", "scrollY", "scrollChild",
     "owner", "lines", "rect", "font", "atlas", "mask", "normalTexture", "highlightTexture", "pushedTexture",
-    "maxLines", "strata", "wordWrap" }) do MOCK_FIELDS[k] = true end
+    "maxLines", "strata", "wordWrap", "color" }) do MOCK_FIELDS[k] = true end
 Widget.__newindex = function(t, k, v)
     if rawget(t, "blizzard") and not M.mockBusy and not MOCK_FIELDS[k] then
         violation("add-on wrote " .. tostring(k) .. " onto the game's frame " .. tostring(rawget(t, "name")))

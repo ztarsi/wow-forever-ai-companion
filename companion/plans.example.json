@@ -23,9 +23,6 @@
    "professions": {
     "Cooking": { "status": "86 of 150.", "next": "The recipe you learn next, who sells or teaches it, and where you find them: Vendor Name, Zone Name 37.0, 56.3.", "tag": "classic", "source": "oldgame" }
    },
-   "gear": [
-    { "id": "f-g1", "title": "Ranged: buy a named item", "detail": "Its stats, the level you need, and where you get it: Vendor Name, Zone Name 52.6, 41.2.", "tag": "lookup", "source": "example", "done": { "equipped": "Named Item" } }
-   ],
    "upgrades": {
     "Ranged": [
      { "item": "Named Item", "reason": "Why it beats the piece you wear, for your main talent tree and role.", "from": "vendor", "how": "Sold by Vendor Name.", "cost": "28 silver", "where": { "zone": "Zone Name", "x": 52.6, "y": 41.2, "label": "Vendor Name" }, "tag": "lookup", "source": "example" },

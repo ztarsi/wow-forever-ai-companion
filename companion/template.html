@@ -144,6 +144,9 @@ details .tip { margin-top: 6px; font-size: 14px; color: var(--muted); display: g
 .slot { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; display: grid; gap: 4px; }
 .slot .sn { font-family: var(--display); font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; }
 .kv { display: flex; flex-wrap: wrap; gap: 6px 10px; }
+details.ups { margin-top: 6px; } details.ups ol { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 10px; }
+li.up { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); }
+li.up .uh { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; justify-content: space-between; }
 .quest { display: grid; gap: 6px; }
 .quest .qh { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; justify-content: space-between; }
 ul.plain { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
@@ -184,6 +187,8 @@ const fmt = n => (typeof n === "number" ? n.toLocaleString("en-US") : "?");
 const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} } };
 let current = null, itemFilter = "all", jumpToTop = false;
 
+const UPGRADE_FROM = { bags: "In your bags", bank: "In your bank", quest: "Quest reward", vendor: "Vendor", crafted: "Crafted", dungeon: "Dungeon drop", world: "World drop", auction: "Auction House" };
+const placeText = w => (w.label ? w.label + " — " : "") + `${w.zone} ${Number(w.x).toFixed(1)}, ${Number(w.y).toFixed(1)}`;
 function chip(label, kind, href) {
   const cls = "chip" + (kind ? " " + kind : "");
   return href ? `<a class="${cls}" href="${esc(href)}" target="_blank" rel="noopener">${esc(label)}</a>` : `<span class="${cls}">${esc(label)}</span>`;
@@ -300,14 +305,34 @@ function renderChar(c) {
     ${c.recipesCaptured.length ? `<p class="muted small">Recipe lists captured for: ${c.recipesCaptured.map(esc).join(", ")}.</p>` : ""}
   </section>`;
 
-  // Gear
-  h += `<section class="blk" id="${c.id}-gear"><header><h2>Gear</h2></header>
-    ${p.gear ? `<ul class="steps">${p.gear.map(s => stepHtml(s)).join("")}</ul>` : ""}
+  // Gear (issue #62): the add-on's gear check, one row per slot, and the companion's upgrades for a slot
+  const gr = c.gear, ups = p.upgrades || {}, worn = {};
+  c.equipment.forEach(e => { worn[e.slot] = e; });
+  const tipOf = e => e && e.tip.length ? `<details><summary>Game tooltip</summary><div class="tip">${e.tip.map(esc).join("\n")}</div></details>` : "";
+  const lvlCell = r => r.verdict === "far behind" ? chip(`${r.behind} levels behind`, "crit") : r.verdict === "behind" ? chip(`${r.behind} levels behind`, "warn")
+    : r.verdict === "on level" ? `<span class="muted">On level</span>` : r.fill ? chip("Equip now", "good") : "";
+  const durCell = r => r.condition === "broken" ? chip("Broken", "crit") : r.condition === "low" ? chip(`${r.durabilityPercent}%`, "warn")
+    : r.durabilityPercent != null ? `<span class="muted num">${r.durabilityPercent}%</span>` : "";
+  const upHtml = u => `<li class="up"><div class="uh"><span class="iname">${esc(u.item)}</span>${chip((UPGRADE_FROM[u.from] || "Upgrade") + (u.cost ? " · " + u.cost : ""), "outline")}</div>
+    <p>${esc(u.reason)}</p>${u.how ? `<p class="muted">${esc(u.how)}</p>` : ""}${u.where ? `<p class="muted small">${esc(placeText(u.where))}</p>` : ""}<div class="kv">${tagChips(u)}</div></li>`;
+  const itemCell = r => r.empty ? `<span class="muted">${r.fill ? `Empty · ${esc(r.fill)} is in your bags` : r.normal ? "Empty (two-handed weapon)" : "Empty"}</span>`
+    : `<span class="iname q${r.quality}">${esc(r.item)}</span>${tipOf(worn[r.slot])}`;
+  h += `<section class="blk" id="${c.id}-gear"><header><h2>Gear</h2></header>`;
+  if (gr && gr.slots) {
+    h += `<p class="card headline">${esc(gr.summary)}</p>
+    <div class="tablewrap"><table><thead><tr><th>Slot</th><th>Worn</th><th>Level</th><th>Durability</th></tr></thead><tbody>
+    ${gr.slots.map(r => { const u = ups[r.slot] || [];
+      return `<tr><td class="muted">${esc(r.label)}</td><td>${itemCell(r)}${u.length ? `<details class="ups"><summary>${u.length} ${u.length === 1 ? "upgrade" : "upgrades"}</summary><ol class="steps">${u.map(upHtml).join("")}</ol></details>` : ""}</td>
+        <td>${lvlCell(r)}</td><td>${durCell(r)}</td></tr>`; }).join("")}
+    </tbody></table></div>`;
+  } else {
+    h += `<p class="muted">The gear check needs add-on 0.19.0 or later. Type /aic save in the game.</p>
     <div class="slotgrid">${c.equipment.map(e => { const dp = e.durMax ? (e.dur / e.durMax) * 100 : null; const kind = dp == null ? "" : dp < 35 ? "crit" : dp < 65 ? "warn" : "good";
       return `<div class="slot"><span class="sn">${esc(e.slot)}</span><span class="iname q${e.q}">${esc(e.name)}</span>
-        ${dp == null ? "" : `${bar(dp, kind)}<span class="small muted num">Durability ${e.dur} of ${e.durMax}</span>`}
-        ${e.tip.length ? `<details><summary>Game tooltip</summary><div class="tip">${e.tip.map(esc).join("\n")}</div></details>` : ""}</div>`; }).join("")}</div>
-    <p class="muted small">Empty slots: ${c.emptySlots.map(esc).join(", ") || "none"}.</p></section>`;
+        ${dp == null ? "" : `${bar(dp, kind)}<span class="small muted num">Durability ${e.dur} of ${e.durMax}</span>`}${tipOf(e)}</div>`; }).join("")}</div>
+    <p class="muted small">Empty slots: ${c.emptySlots.map(esc).join(", ") || "none"}.</p>`;
+  }
+  h += `</section>`;
 
   // Talents
   const t = c.talents, tp = p.talents || {};

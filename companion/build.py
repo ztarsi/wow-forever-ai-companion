@@ -55,6 +55,7 @@ def build_char(key, store):
         eq.append({"slot": it.get("slotName"), "name": it.get("name"), "q": it.get("quality"),
                    "dur": it.get("durability"), "durMax": it.get("durabilityMax"), "tip": lst(it.get("tooltip"))[1:]})
     out["equipment"] = eq
+    out["gear"] = s.get("gear")   # the add-on's gear check (0.19.0 and later)
     out["emptySlots"] = [x for x in ALL_SLOTS if x not in have]
     # bags + items
     item_plans = plan.get("items", {})

@@ -259,6 +259,85 @@ function Panel.items(store, adviceFor, ruleFor)
     return out
 end
 
+-------------------------------------------------------------------------------
+-- The Gear tab (issue #62): the add-on's gear check from the snapshot, one row per slot,
+-- and the companion's upgrade options for a slot, opened by clicking it.
+-------------------------------------------------------------------------------
+
+local MID = " \194\183 "   -- " · " as UTF-8
+local QUALITY_COLOR = {
+    [0] = { 0.62, 0.62, 0.62 }, [1] = { 1, 1, 1 }, [2] = { 0.12, 1, 0 }, [3] = { 0, 0.44, 0.87 },
+    [4] = { 0.64, 0.21, 0.93 }, [5] = { 1, 0.5, 0 },
+}
+local GREY, YELLOW, ORANGE, RED = { 0.66, 0.66, 0.66 }, { 1, 0.82, 0 }, { 1, 0.6, 0.2 }, { 1, 0.36, 0.36 }
+local UPGRADE_FROM = {
+    bags = "In your bags", bank = "In your bank", quest = "Quest reward", vendor = "Vendor", crafted = "Crafted",
+    dungeon = "Dungeon drop", world = "World drop", auction = "Auction House",
+}
+Panel.UPGRADE_FROM = UPGRADE_FROM
+
+-- One upgrade option as a line: the item, then what it is, why, how, where and how sure.
+local function upgradeLine(u, sources)
+    local more = {}
+    local from = UPGRADE_FROM[u.from] or "Upgrade"
+    if type(u.cost) == "string" and u.cost ~= "" then from = from .. MID .. u.cost end
+    more[#more + 1] = from
+    if type(u.reason) == "string" and u.reason ~= "" then more[#more + 1] = u.reason end
+    if type(u.how) == "string" and u.how ~= "" then more[#more + 1] = u.how end
+    local line = { kind = "upgrade", title = tostring(u.item or ""), caution = Panel.CAUTION[u.tag] }
+    local where = Panel.place(u.where)
+    if where then more[#more + 1] = where line.place = u.where end
+    local src = u.source and type(sources) == "table" and sources[u.source] or nil
+    if type(src) == "table" and src.scope == "classic" and not line.caution then line.caution = Panel.CAUTION.classic end
+    if line.caution then more[#more + 1] = line.caution end
+    if type(src) == "table" and src.label then more[#more + 1] = "Source: " .. src.label end
+    line.detail = table.concat(more, "\n")
+    return line
+end
+
+function Panel.gear(store, plan, sources)
+    local s = type(store) == "table" and store.snapshot or nil
+    local g = type(s) == "table" and s.gear or nil
+    local t = {}
+    if type(g) ~= "table" or type(g.summary) ~= "string" then
+        t[#t + 1] = { kind = "text", title = "No gear check yet. Type /aic to take a snapshot." }
+        return t
+    end
+    t[#t + 1] = { kind = "lead", title = g.summary }
+    t[#t + 1] = { kind = "slot", header = true, label = "Slot", title = "Worn", lvl = "Level", dur = "Durability" }
+    local ups = type(plan) == "table" and type(plan.upgrades) == "table" and plan.upgrades or {}
+    for _, r in ipairs(list(g.slots)) do
+        if type(r) == "table" and r.slot then
+            local l = { kind = "slot", id = "slot:" .. tostring(r.slot), label = r.label or r.slot }
+            if r.empty then
+                l.color = GREY
+                if r.fill then
+                    l.title, l.lvl, l.lvlColor = "Empty" .. MID .. tostring(r.fill) .. " is in your bags", "Equip now", YELLOW
+                elseif r.normal then
+                    l.title = "Empty (two-handed weapon)"
+                else
+                    l.title = "Empty"
+                end
+            else
+                l.title = tostring(r.item or "?")
+                l.color = QUALITY_COLOR[tonumber(r.quality) or 1] or QUALITY_COLOR[1]
+                if r.verdict == "on level" then l.lvl, l.lvlColor = "On level", GREY
+                elseif r.verdict == "behind" then l.lvl, l.lvlColor = tostring(r.behind) .. " levels behind", YELLOW
+                elseif r.verdict == "far behind" then l.lvl, l.lvlColor = tostring(r.behind) .. " levels behind", ORANGE end
+                if r.condition == "broken" then l.dur, l.durColor = "Broken", RED
+                elseif r.condition == "low" then l.dur, l.durColor = tostring(r.durabilityPercent) .. "%", ORANGE
+                elseif tonumber(r.durabilityPercent) then l.dur, l.durColor = tostring(r.durabilityPercent) .. "%", GREY end
+            end
+            l.upgrades = {}
+            for _, u in ipairs(list(ups[r.slot])) do
+                if type(u) == "table" and u.item then l.upgrades[#l.upgrades + 1] = upgradeLine(u, sources) end
+            end
+            t[#t + 1] = l
+        end
+    end
+    return t
+end
+
 -- Everything the panel shows for one character, section by section.
 -- plans: AICompanionPlans; store: DB.characters[charKey]; ticks: manual ticks for this character.
 function Panel.model(plans, firstName, store, ticks, adviceFor, ruleFor)
@@ -343,10 +422,6 @@ function Panel.model(plans, firstName, store, ticks, adviceFor, ruleFor)
                 end
             end
         end
-        t = section("gear")
-        for _, step in ipairs(list(plan.gear)) do
-            if type(step) == "table" then t[#t + 1] = stepLine(step, f, ticks, sources) end
-        end
         t = section("talents")
         local tp = plan.talents
         if type(tp) == "table" then
@@ -380,6 +455,7 @@ function Panel.model(plans, firstName, store, ticks, adviceFor, ruleFor)
         end
     end
     m.sections.items = Panel.items(store, adviceFor, ruleFor)
+    m.sections.gear = Panel.gear(store, plan, sources)
     return m
 end
 
@@ -402,6 +478,9 @@ local LIST_HIGHLIGHT = "Interface\\QuestFrame\\UI-QuestTitleHighlight"
 -- The row arrow: points right when the step is closed, down when it is open (the same art, turned).
 local ARROWS = { "Interface\\ChatFrame\\ChatFrameExpandArrow", "Interface\\Buttons\\UI-SpellbookIcon-NextPage-Up" }
 local DOT = " \194\183 "   -- " · " as UTF-8, which the game's fonts draw
+-- Gear tab columns (issue #62): slot name on the left; level, durability and upgrades on the right.
+local SLOT_W, LEVEL_W, DUR_W, MORE_W, COL_GAP = 88, 118, 66, 80, 8
+local COLS_W = LEVEL_W + DUR_W + MORE_W + 3 * COL_GAP
 
 local frame, body, scroll, content, bar, pool = nil, nil, nil, nil, nil, {}
 local tabs = {}
@@ -483,6 +562,24 @@ function Panel.rows(m, key, open)
             end
         end
         if #rows == 0 then add({ key = "empty", text = "No snapshot of your bags yet. Type /aic to take one.", style = "text" }) end
+        return rows
+    end
+    if key == "gear" then
+        for i, l in ipairs(m.sections.gear or {}) do
+            if l.kind == "slot" then
+                local n = l.upgrades and #l.upgrades or 0
+                add({ key = l.id or ("gear:" .. i), style = "slot", header = l.header, label = l.label, text = l.title,
+                      color = l.color, lvl = l.lvl, lvlColor = l.lvlColor, dur = l.dur, durColor = l.durColor,
+                      more = n > 0 and (n .. (n == 1 and " upgrade" or " upgrades")) or nil, expandable = n > 0 })
+                if n > 0 and open == l.id then
+                    for j, u in ipairs(l.upgrades) do
+                        add({ key = l.id .. ":" .. j, style = "upgrade", text = u.title, sub = u.detail, place = u.place })
+                    end
+                end
+            else
+                add({ key = "gear:" .. i, text = l.title, style = l.kind })
+            end
+        end
         return rows
     end
     if not m.hasPlan then
@@ -574,6 +671,12 @@ local function rowFrame(i)
     r.defer = CreateFrame("Button", nil, r, "UIPanelButtonTemplate")      -- Do later / Do now
     r.defer:SetSize(90, 20)
     r.defer:Hide()
+    r.slotName = r:CreateFontString(nil, "OVERLAY", FONT_TEXT)   -- Gear tab columns
+    r.lvl = r:CreateFontString(nil, "OVERLAY", FONT_TEXT)
+    r.dur = r:CreateFontString(nil, "OVERLAY", FONT_TEXT)
+    r.more = r:CreateFontString(nil, "OVERLAY", FONT_TEXT)
+    for _, fs in ipairs({ r.slotName, r.lvl, r.dur, r.more }) do fs:SetJustifyH("LEFT") fs:SetWordWrap(false) end
+    r.more:SetJustifyH("RIGHT")
     r.line = r:CreateTexture(nil, "ARTWORK")             -- the "Done" divider rule
     r.line:SetHeight(1)
     r.line:SetColorTexture(1, 1, 1, 0.15)
@@ -603,8 +706,10 @@ local function layout(rows, width, ticks)
         f:ClearAllPoints()
         f:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -y)
         f:SetWidth(width)
-        local x = MARGIN
-        local step = r.style == "step"
+        local slot, upg = r.style == "slot", r.style == "upgrade"
+        local x = MARGIN + ((slot or upg) and SLOT_W or 0)   -- a slot's item and its upgrades line up
+        local cols = slot and COLS_W or 0
+        local step = r.style == "step" or (slot and not r.header)
         f.bg:SetShown(r.isNext == true)
         f.line:Hide()
         -- A step title is one line. One too long for it is cut off by the game, so such a row
@@ -613,7 +718,7 @@ local function layout(rows, width, ticks)
         if step and type(r.text) == "string" then
             f.title:SetFontObject(FONT_TITLE)
             f.title:SetWordWrap(false)
-            f.title:SetWidth(width - x - (r.check and 28 or 0) - MARGIN - 20 - (r.isNext and 40 or 0))
+            f.title:SetWidth(width - x - cols - (r.check and 28 or 0) - MARGIN - 20 - (r.isNext and 40 or 0))
             f.title:SetText(r.text)
             local ok, truncated = pcall(function() return f.title:IsTruncated() end)
             if ok and type(truncated) == "boolean" then cut = truncated
@@ -626,15 +731,16 @@ local function layout(rows, width, ticks)
         if open and cut then sub = sub and (r.text .. "\n" .. sub) or r.text end
         -- expand arrow on the right, so it is clear the row opens: right when closed, down when open
         local right = MARGIN
+        if slot then right = MARGIN + 20 end                 -- columns line up whether or not a slot opens
         if step and expandable then
             f.arrow:ClearAllPoints()
             f.arrow:SetPoint("TOPRIGHT", f, "TOPRIGHT", -MARGIN, -7)
             local art
             for _, path in ipairs(ARROWS) do if hasFile(path) then art = path break end end
             if art then f.arrow:SetTexture(art) else f.arrow:SetColorTexture(1, 1, 1, 0.4) end
-            f.arrow:SetRotation(sub ~= nil and -math.pi / 2 or 0)
+            f.arrow:SetRotation((sub ~= nil or (slot and open)) and -math.pi / 2 or 0)
             f.arrow:Show()
-            right = right + 20
+            if not slot then right = right + 20 end
         else
             f.arrow:Hide()
         end
@@ -663,18 +769,40 @@ local function layout(rows, width, ticks)
         end
         local font = FONT_TITLE
         if r.style == "heading" or r.style == "divider" then font = FONT_HEADING
-        elseif r.style == "text" or r.style == "progress" then font = FONT_TEXT end
-        local tx = (step or r.check) and x or MARGIN
+        elseif r.style == "text" or r.style == "progress" or r.header then font = FONT_TEXT end
+        local tx = (step or r.check or slot or upg) and x or MARGIN
         f.title:SetFontObject(font)
         f.title:ClearAllPoints()
         f.title:SetPoint("TOPLEFT", f, "TOPLEFT", tx, -5)
-        f.title:SetWidth(width - tx - right)
+        f.title:SetWidth(width - tx - right - cols)
         f.title:SetWordWrap(not step)                    -- step titles are one line; everything else wraps
         f.title:SetText(r.text or "")
         if r.style == "heading" or r.style == "divider" then f.title:SetTextColor(1, 0.82, 0)
         elseif r.done then f.title:SetTextColor(DONE_GREY, DONE_GREY, DONE_GREY)
         elseif r.style == "progress" then f.title:SetTextColor(DETAIL_GREY, DETAIL_GREY, DETAIL_GREY)
         else f.title:SetTextColor(1, 1, 1) end
+        if r.header then f.title:SetTextColor(GREY[1], GREY[2], GREY[3])
+        elseif r.color and not r.done then f.title:SetTextColor(r.color[1], r.color[2], r.color[3]) end
+        -- Gear tab columns: the slot's name, then level, durability and upgrades at the right
+        if slot then
+            local tone = r.header and GREY or nil
+            local function col(fs, text, color, w, fromRight)
+                fs:ClearAllPoints()
+                if fromRight then fs:SetPoint("TOPRIGHT", f, "TOPRIGHT", -fromRight, -8)
+                else fs:SetPoint("TOPLEFT", f, "TOPLEFT", MARGIN, -8) end
+                fs:SetWidth(w)
+                fs:SetText(text or "")
+                local c = tone or color or GREY
+                fs:SetTextColor(c[1], c[2], c[3])
+                fs:SetShown(text ~= nil and text ~= "")
+            end
+            col(f.slotName, r.label, GREY, SLOT_W - COL_GAP)
+            col(f.more, r.more, YELLOW, MORE_W, right)
+            col(f.dur, r.dur, r.durColor, DUR_W, right + MORE_W + COL_GAP)
+            col(f.lvl, r.lvl, r.lvlColor, LEVEL_W, right + MORE_W + DUR_W + 2 * COL_GAP)
+        else
+            f.slotName:Hide() f.lvl:Hide() f.dur:Hide() f.more:Hide()
+        end
         local h = math.max(textHeight(f.title, 18) + 8, step and ROW_H or 20)
         if r.style == "divider" then
             f.line:ClearAllPoints()
