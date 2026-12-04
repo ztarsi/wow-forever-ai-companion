@@ -139,7 +139,6 @@ class Content(PanelTest):
         self.assertEqual(prof[0]["title"], "Leatherworking 50/75")
         self.assertEqual(prof[1]["title"], "Next: Train Journeyman in Testtown.")
         self.assertEqual((prof[1]["source"], prof[1]["caution"]), ("Source: Old wiki: page", "From the original game. Not confirmed for Forever."))
-        self.assertFalse(m["sections"]["gear"][0]["done"])
         self.assertEqual(m["sections"]["talents"][0]["title"], "5 points in Marksmanship.")
         self.assertEqual(m["bagsNote"], "Two free slots in the pouch.")
 
@@ -193,7 +192,7 @@ class Window(PanelTest):
     def test_tabs(self):
         g = self.game(data_source=data_file())
         f = self.open(g)
-        for key, first in (("questing", "Testvale"), ("professions", "Leatherworking 50/75"), ("gear", "Ranged: Hunting Bow"),
+        for key, first in (("questing", "Testvale"), ("professions", "Leatherworking 50/75"), ("gear", "2 pieces are behind your level, your ranged weapon by 19 levels."),
                            ("talents", "5 points in Marksmanship."), ("items", "Sell to vendor")):
             self.panel(g).select(key)
             self.assertEqual(to_py(f.lastRows)[0]["text"], first, key)
@@ -829,6 +828,7 @@ class LongLines(PanelTest):
         c = plan["characters"]["Testchar"]
         c["professions"] = {"First Aid": {"status": "66 of 150.", "next": LONG_NEXT, "tag": "game"}}
         c["next"].append({"id": "t-short", "title": "Hearth home", "tag": "game"})
+        c["questing"][0]["steps"].append({"id": "q-short", "title": "Hearth to Testtown", "tag": "game"})
         return plan
 
     def row(self, g, starts):
@@ -875,11 +875,11 @@ class LongLines(PanelTest):
     def test_short_line_without_details_does_not_open(self):
         g = self.game(data_source=data_file(self.plan()))
         self.open(g)
-        self.panel(g).select("gear")
-        r = self.row(g, "Ranged: Hunting Bow")
+        self.panel(g).select("questing")
+        r = self.row(g, "Hearth to Testtown")
         self.assertFalse(r.arrow.shown)
         r.scripts.OnClick(r)
-        self.assertFalse(self.row(g, "Ranged: Hunting Bow").sub.shown)
+        self.assertFalse(self.row(g, "Hearth to Testtown").sub.shown)
 
     def test_a_do_next_step_without_details_opens_to_its_do_later_button(self):
         g = self.game(data_source=data_file(self.plan()))
@@ -1186,6 +1186,182 @@ class GearUpgradesFormat(PanelTest):
             p, _ = self.gen(b)
             self.assertNotEqual(p.returncode, 0, b)
             self.assertTrue("upgrades" in p.stderr or "where" in p.stderr, (b, p.stderr))
+
+
+class GearTab(PanelTest):
+    """Issue #62: the Gear tab shows the gear check instead of the plan's gear steps: one sentence,
+    then one row per slot (broken first) with how far behind and the durability. A slot with the
+    companion's upgrades opens on click to list them, each with a Waypoint button when it has a place.
+    Warnings stay in the chat; the tab has no warning box."""
+
+    UPGRADES = {"Ranged": [
+        {"item": "Heavy Recurve Bow", "reason": "Better damage for Marksmanship.", "from": "vendor",
+         "how": "Sold by the bowyer.", "cost": "28 silver", "tag": "lookup",
+         "where": {"zone": "Elwynn Forest", "x": 40.2, "y": 51.0, "label": "Bowyer"}},
+        {"item": "Old Longbow", "reason": "Free from a quest you have.", "from": "quest",
+         "how": "Reward of Boar Trouble.", "tag": "classic"}]}
+
+    def plan(self, upgrades=None):
+        import copy
+        plan = copy.deepcopy(PLAN)
+        if upgrades is not None:
+            plan["characters"]["Testchar"]["upgrades"] = upgrades
+        return plan
+
+    def rows(self, g):
+        self.panel(g).select("gear")
+        return to_py(g.lua.globals().AICompanionPanel.lastRows)
+
+    def slot(self, rows, label):
+        return next(r for r in rows if r.get("style") == "slot" and r.get("label") == label)
+
+    def test_summary_then_one_row_per_slot(self):
+        w = W.world()
+        w["durability"] = {5: [0, 60], 18: [40, 40]}
+        g = self.game(w, data_source=data_file(self.plan()))
+        self.open(g)
+        rows = self.rows(g)
+        self.assertEqual((rows[0]["style"], rows[0]["text"]),
+                         ("lead", "2 pieces are behind your level, your ranged weapon by 19 levels, and 1 piece is broken. "
+                                  "Repair first."))
+        self.assertTrue(rows[1]["header"])
+        slots = [r for r in rows if r.get("style") == "slot" and not r.get("header")]
+        self.assertEqual(len(slots), 17)
+        chest = slots[0]                                         # broken first
+        self.assertEqual((chest["label"], chest["text"], chest["lvl"], chest["dur"]),
+                         ("Chest", "Rough Leather Vest", "15 levels behind", "Broken"))
+        ranged = self.slot(rows, "Ranged")
+        self.assertEqual((ranged["text"], ranged["lvl"], ranged["dur"]), ("Worn Shortbow", "19 levels behind", "100%"))
+        self.assertEqual(self.slot(rows, "Head")["text"], "Empty")
+
+    def test_no_warning_box_and_no_gear_steps(self):
+        w = W.world()
+        w["durability"] = {5: [0, 60]}
+        g = self.game(w, data_source=data_file(self.plan()))
+        self.open(g)
+        texts = [r.get("text") for r in self.rows(g)]
+        self.assertNotIn("Ranged: Hunting Bow", texts)          # the plan's gear step
+        self.assertFalse(any("Repair first." == t or (t or "").startswith("Broken:") for t in texts))
+
+    def test_shows_without_a_plan(self):
+        g = self.game()
+        self.open(g)
+        rows = self.rows(g)
+        self.assertEqual(rows[0]["text"], "2 pieces are behind your level, your ranged weapon by 19 levels.")
+
+    def test_empty_slot_the_bags_can_fill(self):
+        w = W.world()
+        w["equipment"] = {5: W.VEST}
+        g = self.game(w)
+        self.open(g)
+        r = self.slot(self.rows(g), "Ranged")
+        self.assertEqual((r["text"], r["lvl"]), ("Empty \u00b7 Hunting Bow is in your bags", "Equip now"))
+
+    def test_upgrades_open_on_click(self):
+        g = self.game(data_source=data_file(self.plan(self.UPGRADES)))
+        f = self.open(g)
+        rows = self.rows(g)
+        ranged = self.slot(rows, "Ranged")
+        self.assertEqual(ranged["more"], "2 upgrades")
+        self.assertTrue(ranged["expandable"])
+        self.assertFalse(any(r.get("style") == "upgrade" for r in rows))
+        self.assertFalse(self.slot(rows, "Chest").get("expandable"))
+        fr = self.frame_for(g, "Worn Shortbow")
+        fr.scripts.OnClick(fr)
+        rows = to_py(f.lastRows)
+        ups = [r for r in rows if r.get("style") == "upgrade"]
+        self.assertEqual([u["text"] for u in ups], ["Heavy Recurve Bow", "Old Longbow"])
+        self.assertEqual(ups[0]["sub"], "Vendor \u00b7 28 silver\nBetter damage for Marksmanship.\nSold by the bowyer.\n"
+                                        "Bowyer \u2014 Elwynn Forest 40.2, 51.0")
+        self.assertEqual(ups[1]["sub"], "Quest reward\nFree from a quest you have.\nReward of Boar Trouble.\n"
+                                        "From the original game. Not confirmed for Forever.")
+        self.assertIsNotNone(self.waypoint(g))                  # the first one has a place
+        fr = self.frame_for(g, "Worn Shortbow")
+        fr.scripts.OnClick(fr)                                  # closes again
+        self.assertFalse(any(r.get("style") == "upgrade" for r in to_py(f.lastRows)))
+
+    def test_waypoint_of_an_upgrade_sets_the_pin(self):
+        w = W.world()
+        w["tomtom"] = "ok"
+        g = self.game(w, data_source=data_file(self.plan(self.UPGRADES)))
+        self.open(g)
+        self.rows(g)
+        self.panel(g).expand("slot:Ranged")
+        b = self.waypoint(g)
+        b.scripts.OnClick(b)
+        wps = to_py(g.lua.globals().TomTom.waypoints)
+        self.assertEqual(wps[0]["title"], "Bowyer")
+
+    def test_off_hand_beside_a_two_handed_weapon(self):
+        w = W.world()
+        w["items"] = dict(W.ITEMS)
+        w["items"][2001] = dict(name="Worn Greataxe", quality=1, type="Weapon", subType="Two-Handed Axes",
+                                equipLoc="INVTYPE_2HWEAPON", itemLevel=20, requiredLevel=15, tooltip=["(4.1 damage per second)"])
+        w["equipment"] = {16: 2001, 18: W.OLD_BOW, 5: W.VEST}
+        g = self.game(w)
+        self.open(g)
+        self.assertEqual(self.slot(self.rows(g), "Off hand")["text"], "Empty (two-handed weapon)")
+
+    def test_slot_rows_draw_their_columns(self):
+        w = W.world()
+        w["durability"] = {5: [0, 60], 18: [40, 40]}
+        g = self.game(w, data_source=data_file(self.plan(self.UPGRADES)))
+        self.open(g)
+        self.rows(g)
+        fr = self.frame_for(g, "Worn Shortbow")
+        self.assertEqual((fr.slotName.text, fr.lvl.text, fr.dur.text, fr.more.text),
+                         ("Ranged", "19 levels behind", "100%", "2 upgrades"))
+        self.assertTrue(fr.arrow.shown)
+        self.assertEqual(fr.title.wordWrap, False)              # one line, cut off with a tooltip when too long
+        chest = self.frame_for(g, "Rough Leather Vest")
+        self.assertEqual(to_py(chest.dur.color)[:3], [1, 0.36, 0.36])     # broken in red
+        self.assertEqual(to_py(chest.title.color)[:3], [1, 1, 1])         # common quality in white
+        self.assertFalse(chest.arrow.shown)
+        self.assertFalse(chest.more.shown)
+        fr.scripts.OnClick(fr)
+        up = self.frame_for(g, "Heavy Recurve Bow")
+        self.assertGreater(up.title.point[4], fr.title.point[4] - 1)       # indented under the slot's item
+        self.assertFalse(up.slotName.shown)
+        self.assertTrue(up.sub.shown)
+        lead = self.frame_for(g, "2 pieces are behind your level, your ranged weapon by 19 levels, and 1 piece is broken. "
+                                 "Repair first.")
+        self.assertTrue(lead.title.wordWrap)
+
+    def test_dashboard_gets_the_gear_check_and_upgrades(self):
+        """The dashboard's Gear section reads the same gear check and the plan's upgrades."""
+        w = W.world()
+        w["durability"] = {5: [0, 60]}
+        g = self.game(w)
+        g.slash("/aic save")
+        d = tempfile.mkdtemp()
+        sv, plans, out = (os.path.join(d, n) for n in ("AICompanion.lua", "plans.json", "index.html"))
+        with open(sv, "w", encoding="utf-8") as fh:
+            fh.write(g.saved["AICompanionDB"])
+        plan = {"roster": ["Testchar"], "sources": {}, "characters": {"Testchar": {"headline": "Plan.", "upgrades": self.UPGRADES}}}
+        with open(plans, "w", encoding="utf-8") as fh:
+            json.dump(plan, fh)
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "companion/build.py"), sv, plans,
+                            os.path.join(ROOT, "companion/template.html"), out], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        page = open(out, encoding="utf-8").read()
+        data = json.loads(page.split("const DATA = ", 1)[1].split(";\n", 1)[0])
+        c = data["chars"][0]
+        self.assertIn("1 piece is broken", c["gear"]["summary"])
+        self.assertEqual(c["gear"]["slots"][0]["condition"], "broken")
+        self.assertEqual(c["plan"]["upgrades"]["Ranged"][0]["item"], "Heavy Recurve Bow")
+        self.assertNotIn("p.gear ?", page)                      # the gear steps are no longer listed
+
+    def frame_for(self, g, text):
+        return g.lua.eval('''(function(t)
+            for _, fr in ipairs(Mock.frames) do
+                if fr.kind == "Button" and rawget(fr, "title") and rawget(fr.title, "text") == t and fr.shown then return fr end
+            end end)''')(text)
+
+    def waypoint(self, g):
+        return g.lua.eval('''(function()
+            for _, fr in ipairs(Mock.frames) do
+                if fr.kind == "Button" and fr.text == "Waypoint" and fr.shown then return fr end
+            end end)()''')
 
 
 class WaypointButton(PanelTest):
