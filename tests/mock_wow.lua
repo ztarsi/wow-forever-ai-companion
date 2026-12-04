@@ -605,7 +605,23 @@ function GetInventoryItemLink(unit, slot)
     return EQUIP[slot] and M.link(EQUIP[slot])
 end
 function GetInventoryItemCount() return 1 end
-function GetInventoryItemDurability() return nil end
+-- W.durability[slot] = { current, max }; slots without an entry have no durability (rings, cloaks)
+function GetInventoryItemDurability(slot)
+    local d = (W.durability or {})[slot]
+    if type(d) ~= "table" then return nil end
+    return d[1], d[2]
+end
+
+-- W.buffs and W.debuffs: lists of { name, spellId }
+C_UnitAuras = {
+    GetAuraDataByIndex = function(unit, index, filter)
+        if unit ~= "player" then return nil end
+        local l = (filter == "HARMFUL" and W.debuffs) or (filter == "HELPFUL" and W.buffs) or nil
+        local a = l and l[index]
+        if type(a) ~= "table" then return nil end
+        return { name = a.name, spellId = a.spellId, applications = 0, duration = a.duration or 600 }
+    end,
+}
 
 C_TooltipInfo = {
     GetBagItem = function(b, s)

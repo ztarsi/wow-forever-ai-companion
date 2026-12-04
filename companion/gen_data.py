@@ -41,7 +41,33 @@ def q(s):
     s = s.encode("ascii", "ignore").decode().replace("|", "/")  # the game treats | as a formatting escape
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
 PLAN_KEYS = ["headline", "headlineShort", "next", "questing", "professions", "gear", "talents", "bags", "blindspots",
-             "suggestedTalents", "basedOn"]
+             "suggestedTalents", "basedOn", "upgrades"]
+# Upgrade options per gear slot (issue #62): the slot names the snapshot's equipment uses.
+GEAR_SLOTS = {"Head", "Neck", "Shoulder", "Back", "Chest", "Wrist", "Hands", "Waist", "Legs", "Feet", "Finger1",
+              "Finger2", "Trinket1", "Trinket2", "MainHand", "OffHand", "Ranged"}
+UPGRADE_FROM = {"bags", "bank", "quest", "vendor", "crafted", "dungeon", "world", "auction"}
+TAGS = {"game", "lookup", "classic", "judgment", "unverified"}
+UPGRADE_TEXT = {"item": 60, "reason": 160, "how": 160, "cost": 60, "source": 60}
+def check_upgrades(cname, u):
+    """{"<slot>": [up to 3 options]}; each {item, reason, from, tag, and optionally how, cost, where, source}."""
+    def bad(why):
+        sys.exit("bad \"upgrades\" for %s: %s. Use {\"<slot>\": [{\"item\", \"reason\", \"from\", \"how\", \"cost\", "
+                 "\"where\", \"tag\", \"source\"}]}, at most 3 per slot" % (cname, why))
+    if not isinstance(u, dict): bad("not a map of gear slots")
+    for slot, opts in u.items():
+        if slot not in GEAR_SLOTS: bad("%r is not a gear slot (one of %s)" % (slot, ", ".join(sorted(GEAR_SLOTS))))
+        if not isinstance(opts, list) or not 1 <= len(opts) <= 3: bad("%s needs a list of one to three options" % slot)
+        for o in opts:
+            if not isinstance(o, dict): bad("an option for %s is not a map" % slot)
+            extra = set(o) - set(UPGRADE_TEXT) - {"from", "tag", "where"}
+            if extra: bad("unknown field %s in %s" % (", ".join(sorted(extra)), slot))
+            for k, n in UPGRADE_TEXT.items():
+                v = o.get(k)
+                if k in ("item", "reason") and v is None: bad("%s in %s is missing" % (k, slot))
+                if v is not None and not (isinstance(v, str) and 0 < len(v.strip()) and len(v) <= n):
+                    bad("%s in %s must be text of 1 to %d characters" % (k, slot, n))
+            if o.get("from") not in UPGRADE_FROM: bad("\"from\" in %s must be one of %s" % (slot, ", ".join(sorted(UPGRADE_FROM))))
+            if o.get("tag") not in TAGS: bad("\"tag\" in %s must be one of %s" % (slot, ", ".join(sorted(TAGS))))
 def lua(v, indent="    "):
     """A JSON value as a Lua literal. Strings go through q(), so they are plain ASCII."""
     if isinstance(v, bool): return "true" if v else "false"
@@ -103,6 +129,7 @@ for cname, c in d.get("characters", {}).items():
         if not ok:
             sys.exit("bad \"basedOn\" for %s: use {\"zone\": \"<snapshot.location.zone>\", \"snapshot\": "
                      "\"<snapshot.takenAtText>\"}" % cname)
+    if "upgrades" in p: check_upgrades(cname, p["upgrades"])
     if "suggestedTalents" in p:   # the companion's main and second talent tree, while the player has not chosen
         st = p["suggestedTalents"]
         ok = (isinstance(st, dict) and set(st) <= {"main", "second"}

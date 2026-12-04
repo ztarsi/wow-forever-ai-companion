@@ -15,6 +15,7 @@ It is built for **WoW: Forever** only (client interface 16001). It is not tested
 | Character snapshots saved to disk | Yes | Yes |
 | Auction price check, with prices in item tooltips | Yes | Yes |
 | Rule-based item advice in tooltips (sell, keep, bank, mail to another character, equip) | Yes | Yes |
+| Gear check: how far behind your gear is, broken pieces and Resurrection Sickness, said once in chat | Yes | Yes |
 | Advice specific to you: quests, recipes, vendors, upgrades, "craft this now" | No | Yes |
 | A dashboard page for all your characters | No | Yes |
 | In-game panel with your plan, steps that tick themselves as you play | Items tab only | Yes |

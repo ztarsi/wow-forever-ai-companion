@@ -233,11 +233,13 @@ def summarize(key, store, db, cfg):
         if isinstance(q, dict) and q.get("questID"):
             quests[str(q["questID"])] = {"title": q.get("title"), "ready": bool(q.get("readyForTurnIn") or q.get("complete"))}
     bags = [b for b in lst(s.get("bags")) if isinstance(b, dict) and b.get("bag") != 5]
-    low = []
+    low, broken = [], []
     for e in lst(s.get("equipment")):
         if isinstance(e, dict) and e.get("durabilityMax"):
             if 100.0 * (e.get("durability") or 0) / e["durabilityMax"] <= cfg["durability_warn_percent"]:
                 low.append(e.get("slotName"))
+            if (e.get("durability") or 0) <= 0:
+                broken.append(e.get("slotName"))
     profs = {}
     for p in lst((s.get("skills") or {}).get("professions")):
         if isinstance(p, dict) and p.get("name"):
@@ -249,6 +251,7 @@ def summarize(key, store, db, cfg):
         "name": c.get("name") or key.split("@")[0], "level": c.get("level"), "zone": loc.get("zone"),
         "talentPoints": c.get("unspentTalentPoints") or 0, "quests": quests,
         "bagsFree": sum(b.get("free") or 0 for b in bags), "durabilityLow": sorted(x for x in low if x),
+        "broken": sorted(x for x in broken if x),
         "equipment": {e.get("slotName"): e.get("name") for e in lst(s.get("equipment")) if isinstance(e, dict)},
         "professions": profs, "bank": (store.get("bank") or {}).get("seenAtText"), "recipes": recipes,
         "trainers": sorted((store.get("trainers") or {}).keys()), "merchants": sorted((store.get("merchants") or {}).keys()),
@@ -285,11 +288,17 @@ def changes(old, new, seen_zones, cfg):
         out.append(("talents", "%s has %s unspent talent points" % (n, new["talentPoints"])))
     if new["bagsFree"] <= cfg["bags_nearly_full_free_slots"] < old["bagsFree"]:
         out.append(("bags_full", "%s's bags are nearly full (%s free)" % (n, new["bagsFree"])))
-    for slot in sorted(set(new["durabilityLow"]) - set(old["durabilityLow"])):
+    # Broken gear (issue #62). A state saved before "broken" existed is a baseline, not a change.
+    newly_broken = set(new.get("broken", [])) - set(old.get("broken", new.get("broken", [])))
+    for slot in sorted(set(new["durabilityLow"]) - set(old["durabilityLow"]) - newly_broken):
         out.append(("repair", "%s's %s needs repair" % (n, slot)))
+    for slot in sorted(newly_broken):
+        out.append(("broken", "%s's %s is broken (0 durability)" % (n, slot)))
     for slot, item in sorted(new["equipment"].items(), key=lambda kv: str(kv[0])):
         if old["equipment"].get(slot) != item:
             out.append(("gear", "%s equipped %s (%s)" % (n, item, slot)))
+    for slot in sorted(set(old["equipment"]) - set(new["equipment"]), key=str):
+        out.append(("gear_empty", "%s's %s slot is now empty" % (n, slot)))
     for prof, p in sorted(new["professions"].items()):
         op = old["professions"].get(prof)
         if not op:

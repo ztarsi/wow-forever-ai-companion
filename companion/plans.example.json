@@ -26,6 +26,12 @@
    "gear": [
     { "id": "f-g1", "title": "Ranged: buy a named item", "detail": "Its stats, the level you need, and where you get it: Vendor Name, Zone Name 52.6, 41.2.", "tag": "lookup", "source": "example", "done": { "equipped": "Named Item" } }
    ],
+   "upgrades": {
+    "Ranged": [
+     { "item": "Named Item", "reason": "Why it beats the piece you wear, for your main talent tree and role.", "from": "vendor", "how": "Sold by Vendor Name.", "cost": "28 silver", "where": { "zone": "Zone Name", "x": 52.6, "y": 41.2, "label": "Vendor Name" }, "tag": "lookup", "source": "example" },
+     { "item": "Quest Reward Bow", "reason": "A little weaker, but free: a reward of a quest already in your log.", "from": "quest", "how": "Quest name, from Quest Giver.", "where": { "zone": "Zone Name", "x": 44.0, "y": 61.5, "label": "Quest Giver" }, "tag": "game" }
+    ]
+   },
    "talents": { "note": "Where your points are now.", "suggestion": "Where your next points go and why.", "tag": "judgment" },
    "bags": "One line on your bag space, for example: your bags have 3 free slots.",
    "blindspots": [

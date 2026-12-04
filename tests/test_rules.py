@@ -158,5 +158,155 @@ class RuleDecisions(unittest.TestCase):
                                                      tooltip=["10 Armor"])))
 
 
+def gear_db(level=30, equipment=(), bags=(), debuffs=(), cls="HUNTER"):
+    """One character with the given worn items, bag items and debuffs."""
+    skills = [{"name": a, "skillLineCategoryID": 8} for a in ("Cloth", "Leather", "Mail")]
+    skills += [{"name": w, "skillLineCategoryID": 6} for w in ("Bows", "Staves", "Daggers")]
+    key = "Gearcheck@Realm"
+    return {"characters": {key: {"snapshot": {
+        "takenAt": 1, "character": {"name": "Gearcheck", "classFile": cls, "level": level},
+        "skillsModern": {"allSkills": skills}, "equipment": list(equipment),
+        "bags": [{"bag": 0, "slots": 16, "free": 10, "items": list(bags)}],
+        "auras": {"buffs": [], "debuffs": list(debuffs)}}}}}, key
+
+
+def worn(slot, slot_id, equip, req, dur=50, dur_max=50, **kw):
+    d = dict(name="%s Piece" % slot, slot=slot_id, slotName=slot, equipSlot=equip, quality=2,
+             qualityName="Uncommon", itemLevel=req + 5, requiredLevel=req, durability=dur, durabilityMax=dur_max)
+    d.update(kw)
+    return d
+
+
+ON_LEVEL_SET = [
+    worn("Head", 1, "INVTYPE_HEAD", 27), worn("Shoulder", 3, "INVTYPE_SHOULDER", 26),
+    worn("Chest", 5, "INVTYPE_CHEST", 28), worn("Waist", 6, "INVTYPE_WAIST", 25),
+    worn("Legs", 7, "INVTYPE_LEGS", 29), worn("Feet", 8, "INVTYPE_FEET", 26),
+    worn("Wrist", 9, "INVTYPE_WRIST", 25), worn("Hands", 10, "INVTYPE_HAND", 27),
+    worn("Back", 15, "INVTYPE_CLOAK", 26, dur=None, dur_max=None),
+    worn("MainHand", 16, "INVTYPE_2HWEAPON", 28, type="Weapon", subType="Staves"),
+    worn("Ranged", 18, "INVTYPE_RANGED", 27, type="Weapon", subType="Bows"),
+]
+
+
+class GearStatus(unittest.TestCase):
+    """Issue #62: how far behind the gear is, what is broken, and what can be fixed now, from the snapshot alone."""
+
+    def status(self, **kw):
+        lua = rules()
+        db, key = gear_db(**kw)
+        return to_py(lua.globals().AICompanionRules.gearStatus(lua.table_from(db, recursive=True), key))
+
+    def slot(self, st, name):
+        return next(s for s in st["slots"] if s["slot"] == name)
+
+    def test_silent_without_a_snapshot(self):
+        lua = rules()
+        self.assertIsNone(lua.globals().AICompanionRules.gearStatus(lua.table_from({"characters": {}}), "Nobody@Realm"))
+
+    def test_on_level_gear_with_nothing_wrong(self):
+        st = self.status(equipment=ON_LEVEL_SET)
+        self.assertEqual(st["summary"], "Your gear is on level.")
+        self.assertEqual(st.get("warnings") or [], [])
+        self.assertEqual(self.slot(st, "Chest")["verdict"], "on level")
+
+    def test_levels_behind_are_measured_from_the_required_level(self):
+        eq = [dict(e) for e in ON_LEVEL_SET]
+        eq[2]["requiredLevel"] = 22         # chest 8 levels behind a level 30
+        eq[9]["requiredLevel"] = 12         # staff 18 levels behind
+        st = self.status(equipment=eq)
+        chest, staff = self.slot(st, "Chest"), self.slot(st, "MainHand")
+        self.assertEqual((chest["verdict"], chest["behind"]), ("behind", 8))
+        self.assertEqual((staff["verdict"], staff["behind"]), ("far behind", 18))
+        self.assertEqual(st["summary"], "2 pieces are behind your level, your main hand weapon by 18 levels.")
+
+    def test_item_level_stands_in_when_there_is_no_required_level(self):
+        eq = [dict(e) for e in ON_LEVEL_SET]
+        eq[0].update(requiredLevel=1, itemLevel=5)   # a starting cap: about level 1
+        st = self.status(equipment=eq)
+        self.assertEqual(self.slot(st, "Head")["verdict"], "far behind")
+
+    def test_broken_pieces_come_first_and_say_repair(self):
+        eq = [dict(e) for e in ON_LEVEL_SET]
+        for i in (0, 2, 4, 5, 6, 10):
+            eq[i]["durability"] = 0
+        eq[1]["durability"] = 5                      # 10%: nearly broken
+        st = self.status(equipment=eq)
+        self.assertEqual(st["summary"], "Your gear is on level, but 6 pieces are broken. Repair first.")
+        self.assertEqual([s["condition"] for s in st["slots"][:7]], ["broken"] * 6 + ["low"])
+        self.assertIn("Your ranged weapon is broken. Repair it.", st["warnings"])
+        self.assertIn("Broken: Head, Chest, Wrists, Legs, Feet. Repair first.", st["warnings"])
+
+    def test_nearly_broken_is_a_quarter_or_less(self):
+        eq = [dict(e) for e in ON_LEVEL_SET]
+        eq[1]["durability"] = 13                     # 26%
+        eq[3]["durability"] = 12                     # 24%
+        st = self.status(equipment=eq)
+        self.assertIsNone(self.slot(st, "Shoulder").get("condition"))
+        self.assertEqual(self.slot(st, "Waist")["condition"], "low")
+        self.assertEqual(st["summary"], "Your gear is on level, but 1 piece is nearly broken. Repair soon.")
+
+    def test_resurrection_sickness(self):
+        st = self.status(equipment=ON_LEVEL_SET, debuffs=[{"name": "Resurrection Sickness", "spellID": 15007}])
+        self.assertTrue(st["resurrectionSickness"])
+        self.assertIn("Resurrection Sickness: rest until it ends.", st["warnings"])
+        self.assertEqual(st["summary"], "Your gear is on level. Rest until Resurrection Sickness ends.")
+
+    def test_empty_slot_filled_from_the_bags(self):
+        eq = [e for e in ON_LEVEL_SET if e["slotName"] != "Ranged"]
+        bow = item("Hunting Bow", type="Weapon", subType="Bows", equipSlot="INVTYPE_RANGED", requiredLevel=24)
+        st = self.status(equipment=eq, bags=[bow])
+        ranged = self.slot(st, "Ranged")
+        self.assertTrue(ranged["empty"])
+        self.assertEqual(ranged["fill"], "Hunting Bow")
+        self.assertIn("Equip Hunting Bow from your bags: your ranged slot is empty.", st["warnings"])
+        self.assertEqual(st["summary"], "Your gear is on level. Equip Hunting Bow from your bags.")
+
+    def test_bag_items_that_cannot_fill_the_slot_do_not(self):
+        eq = [e for e in ON_LEVEL_SET if e["slotName"] not in ("Ranged", "Legs", "Neck")]
+        bags = [item("Gun", type="Weapon", subType="Guns", equipSlot="INVTYPE_RANGEDRIGHT", requiredLevel=20),
+                item("Late Bow", type="Weapon", subType="Bows", equipSlot="INVTYPE_RANGED", requiredLevel=35),
+                item("Plate Legs", type="Armor", subType="Plate", equipSlot="INVTYPE_LEGS", requiredLevel=20),
+                item("Mage Amulet", type="Armor", subType="Miscellaneous", equipSlot="INVTYPE_NECK",
+                     requiredLevel=20, tooltip=["Classes: Mage"])]
+        st = self.status(equipment=eq, bags=bags)
+        for name in ("Ranged", "Legs", "Neck"):
+            self.assertTrue(self.slot(st, name)["empty"])
+            self.assertIsNone(self.slot(st, name).get("fill"), name)
+        self.assertEqual(st.get("warnings") or [], [])
+
+    def test_off_hand_is_empty_by_design_with_a_two_handed_weapon(self):
+        st = self.status(equipment=ON_LEVEL_SET)
+        off = self.slot(st, "OffHand")
+        self.assertTrue(off["empty"])
+        self.assertTrue(off["normal"])
+
+    def test_one_ring_fills_one_ring_slot(self):
+        ring = item("Copper Ring", type="Armor", subType="Miscellaneous", equipSlot="INVTYPE_FINGER", requiredLevel=10)
+        st = self.status(equipment=ON_LEVEL_SET, bags=[ring])
+        self.assertEqual(self.slot(st, "Finger1").get("fill"), "Copper Ring")
+        self.assertIsNone(self.slot(st, "Finger2").get("fill"))
+
+    def test_shirt_tabard_and_ammo_are_left_out(self):
+        eq = ON_LEVEL_SET + [worn("Shirt", 4, "INVTYPE_BODY", 1), worn("Tabard", 19, "INVTYPE_TABARD", 1)]
+        st = self.status(equipment=eq)
+        self.assertFalse({"Shirt", "Tabard", "Ammo"} & {s["slot"] for s in st["slots"]})
+        self.assertEqual(st["summary"], "Your gear is on level.")
+
+    def test_broken_equipped_item_gets_repair_advice_on_its_tooltip(self):
+        lua = rules()
+        eq = [dict(e) for e in ON_LEVEL_SET]
+        eq[2]["durability"] = 0
+        eq[4]["durability"] = 10
+        db, key = gear_db(equipment=eq)
+        out = to_py(lua.globals().AICompanionRules.adviseAll(lua.table_from(db, recursive=True), key)[0])
+        a = out["Chest Piece"]
+        a = tuple(a) if isinstance(a, list) else (a[1], a[2], a[3])
+        self.assertEqual(a, ("repair", "Broken (0 durability). Repair it now.", "repair"))
+        b = out["Legs Piece"]
+        b = tuple(b) if isinstance(b, list) else (b[1], b[2], b[3])
+        self.assertEqual(b, ("repair", "Durability 20%. Repair soon.", "repair"))
+        self.assertNotIn("Head Piece", out)
+
+
 if __name__ == "__main__":
     unittest.main()
