@@ -424,6 +424,18 @@ function R.advise(ctx, item)
     return nil
 end
 
+local LOW_DURABILITY = 25   -- percent; the same as automatic updates use
+
+-- A worn piece's durability: "broken" at 0, "low" at a quarter or less, else nothing; and the percent.
+local function condition(e)
+    local cur, max = tonumber(e.durability), tonumber(e.durabilityMax)
+    if not cur or not max or max <= 0 then return nil end
+    local pct = math.floor(100 * cur / max + 0.5)
+    if cur <= 0 then return "broken", 0 end
+    if 100 * cur / max <= LOW_DURABILITY then return "low", pct end
+    return nil, pct
+end
+
 -- Advice for everything the character carries or has banked, by item name.
 function R.adviseAll(db, charKey)
     local ctx = R.context(db, charKey)
@@ -440,7 +452,187 @@ function R.adviseAll(db, charKey)
             end
         end
     end
+    for _, e in ipairs(list(store.snapshot.equipment)) do   -- worn pieces: only their durability (issue #62)
+        if type(e) == "table" and e.name and not out[e.name] then
+            local cond, pct = condition(e)
+            if cond == "broken" then out[e.name] = { "repair", "Broken (0 durability). Repair it now.", "repair" }
+            elseif cond == "low" then out[e.name] = { "repair", "Durability " .. pct .. "%. Repair soon.", "repair" } end
+        end
+    end
     run(store.snapshot.bags)
     run(type(store.bank) == "table" and store.bank.bags or nil)
     return out, ctx
+end
+
+-------------------------------------------------------------------------------
+-- Gear status (issue #62): for every equipment slot, what is worn, how far it is behind the
+-- character's level, its durability, and empty slots that something in the bags can fill now.
+-- Worked out from the snapshot alone; anything it cannot tell is left out.
+-------------------------------------------------------------------------------
+
+local GEAR_SLOTS = {
+    { "Head", "Head" }, { "Neck", "Neck" }, { "Shoulder", "Shoulders" }, { "Back", "Back" }, { "Chest", "Chest" },
+    { "Wrist", "Wrists" }, { "Hands", "Hands" }, { "Waist", "Waist" }, { "Legs", "Legs" }, { "Feet", "Feet" },
+    { "Finger1", "Ring 1" }, { "Finger2", "Ring 2" }, { "Trinket1", "Trinket 1" }, { "Trinket2", "Trinket 2" },
+    { "MainHand", "Main hand" }, { "OffHand", "Off hand" }, { "Ranged", "Ranged" },
+}
+R.GEAR_SLOTS = GEAR_SLOTS
+local WEAPON_SLOTS = { MainHand = "main hand", OffHand = "off hand", Ranged = "ranged" }
+local WEAPON_WORDS = { MainHand = "main hand weapon", OffHand = "off-hand item", Ranged = "ranged weapon" }
+-- Which slots an item from the bags can go in. A one-handed weapon goes in the main hand only:
+-- the off hand needs Dual Wield, which the snapshot does not show.
+local FITS = {
+    INVTYPE_HEAD = { "Head" }, INVTYPE_NECK = { "Neck" }, INVTYPE_SHOULDER = { "Shoulder" }, INVTYPE_CLOAK = { "Back" },
+    INVTYPE_CHEST = { "Chest" }, INVTYPE_ROBE = { "Chest" }, INVTYPE_WRIST = { "Wrist" }, INVTYPE_HAND = { "Hands" },
+    INVTYPE_WAIST = { "Waist" }, INVTYPE_LEGS = { "Legs" }, INVTYPE_FEET = { "Feet" },
+    INVTYPE_FINGER = { "Finger1", "Finger2" }, INVTYPE_TRINKET = { "Trinket1", "Trinket2" },
+    INVTYPE_WEAPON = { "MainHand" }, INVTYPE_WEAPONMAINHAND = { "MainHand" }, INVTYPE_2HWEAPON = { "MainHand" },
+    INVTYPE_WEAPONOFFHAND = { "OffHand" }, INVTYPE_SHIELD = { "OffHand" }, INVTYPE_HOLDABLE = { "OffHand" },
+    INVTYPE_RANGED = { "Ranged" }, INVTYPE_RANGEDRIGHT = { "Ranged" }, INVTYPE_THROWN = { "Ranged" },
+    INVTYPE_RELIC = { "Ranged" },
+}
+local BEHIND, FAR_BEHIND = 6, 12      -- levels between the item's level and the character's
+R.BEHIND, R.FAR_BEHIND, R.LOW_DURABILITY = BEHIND, FAR_BEHIND, LOW_DURABILITY
+local RESURRECTION_SICKNESS = 15007
+
+-- The level an item is meant for: its required level, or about its item level less five for
+-- items with no level requirement (the original game's quest rewards sit about there).
+local function itemLevelFor(e)
+    local req, il = tonumber(e.requiredLevel), tonumber(e.itemLevel)
+    if req and req > 1 then return req end
+    if il then return math.max(1, il - 5) end
+    return req
+end
+
+-- Can the character put this bag item on now? Only when the snapshot shows it can.
+local function canWear(ctx, it)
+    if (tonumber(it.requiredLevel) or 999) > ctx.level then return false end
+    local t, sub = it.type, it.subType or ""
+    local classes = tipFind(it, "^Classes: (.+)$")
+    if classes then
+        if not ctx.class then return false end
+        local mine = false
+        for word in classes:gmatch("[^,]+") do if word:gsub("%s", ""):upper() == ctx.class then mine = true end end
+        if not mine then return false end
+    end
+    if t == "Weapon" then
+        if sub == "Fishing Pole" or sub == "Miscellaneous" then return false end
+        return ctx.weapons ~= nil and ctx.weapons[sub] == true
+    end
+    if t ~= "Armor" then return false end
+    if sub == "Shields" then return ctx.armor ~= nil and (ctx.armor["Shield"] or ctx.armor["Shields"]) == true end
+    if ARMOR_KINDS[sub] and sub ~= "Cloth" and it.equipSlot ~= "INVTYPE_CLOAK" then
+        return ctx.armor ~= nil and ctx.armor[sub] == true
+    end
+    return true
+end
+
+local function plural(n, one, many) return n .. " " .. (n == 1 and one or many) end
+
+function R.gearStatus(db, charKey)
+    local ctx = R.context(db, charKey)
+    if not ctx then return nil end
+    local s = db.characters[charKey].snapshot
+    local bySlot = {}
+    for _, e in ipairs(list(s.equipment)) do
+        if type(e) == "table" and e.slotName then bySlot[e.slotName] = e end
+    end
+    local st = { level = ctx.level, slots = {}, broken = {}, low = {}, behind = {}, fillNow = {}, warnings = {} }
+    local used, rows = {}, {}
+    for i, def in ipairs(GEAR_SLOTS) do
+        local key, label = def[1], def[2]
+        local e, row = bySlot[key], { slot = key, label = label, order = i }
+        if e then
+            row.item, row.quality, row.qualityName = e.name, e.quality, e.qualityName
+            row.itemLevel, row.requiredLevel = e.itemLevel, e.requiredLevel
+            local lvl = itemLevelFor(e)
+            if lvl then
+                row.behind = math.max(0, ctx.level - lvl)
+                row.verdict = (row.behind >= FAR_BEHIND and "far behind") or (row.behind >= BEHIND and "behind") or "on level"
+                if row.behind >= BEHIND then st.behind[#st.behind + 1] = key end
+            end
+            row.durability, row.durabilityMax = e.durability, e.durabilityMax
+            local cond, pct = condition(e)
+            row.condition, row.durabilityPercent = cond, pct
+            if cond == "broken" then st.broken[#st.broken + 1] = key elseif cond == "low" then st.low[#st.low + 1] = key end
+        else
+            row.empty = true
+            local main = bySlot.MainHand
+            if key == "OffHand" and type(main) == "table" and main.equipSlot == "INVTYPE_2HWEAPON" then
+                row.normal = true
+            else
+                for _, b in ipairs(list(s.bags)) do
+                    for _, it in ipairs(list(type(b) == "table" and b.bag ~= 5 and b.items)) do
+                        if not row.fill and type(it) == "table" and it.name and not used[it] then
+                            for _, k in ipairs(FITS[it.equipSlot or ""] or {}) do
+                                if k == key and canWear(ctx, it) then row.fill = it.name; used[it] = true; break end
+                            end
+                        end
+                    end
+                end
+                if row.fill then st.fillNow[#st.fillNow + 1] = { slot = key, item = row.fill } end
+            end
+        end
+        rows[#rows + 1] = row
+    end
+    -- broken pieces first, then nearly broken, then the rest in slot order
+    local rank = { broken = 1, low = 2 }
+    table.sort(rows, function(a, b)
+        local ra, rb = rank[a.condition] or 3, rank[b.condition] or 3
+        if ra ~= rb then return ra < rb end
+        return a.order < b.order
+    end)
+    for _, r in ipairs(rows) do r.order = nil; st.slots[#st.slots + 1] = r end
+    for _, a in ipairs(list(type(s.auras) == "table" and s.auras.debuffs)) do
+        if type(a) == "table" and (a.spellID == RESURRECTION_SICKNESS or a.name == "Resurrection Sickness") then
+            st.resurrectionSickness = true
+        end
+    end
+    -- warnings: one sentence each, most urgent first
+    local labels, brokenArmor = {}, {}
+    for _, def in ipairs(GEAR_SLOTS) do labels[def[1]] = def[2] end
+    for _, def in ipairs(GEAR_SLOTS) do
+        for _, k in ipairs(st.broken) do
+            if k == def[1] then
+                if WEAPON_SLOTS[k] then
+                    st.warnings[#st.warnings + 1] = "Your " .. WEAPON_WORDS[k] .. " is broken. Repair it."
+                else
+                    brokenArmor[#brokenArmor + 1] = labels[k]
+                end
+            end
+        end
+    end
+    if #brokenArmor > 0 then st.warnings[#st.warnings + 1] = "Broken: " .. table.concat(brokenArmor, ", ") .. ". Repair first." end
+    if st.resurrectionSickness then st.warnings[#st.warnings + 1] = "Resurrection Sickness: rest until it ends." end
+    for _, f in ipairs(st.fillNow) do
+        st.warnings[#st.warnings + 1] = "Equip " .. f.item .. " from your bags: your " .. labels[f.slot]:lower() .. " slot is empty."
+    end
+    -- the summary: how far behind, then the one thing to do first
+    local worn, behindN, worst = 0, #st.behind, nil
+    for _, r in ipairs(st.slots) do
+        if r.verdict then worn = worn + 1 end
+        if WEAPON_SLOTS[r.slot] and r.verdict == "far behind" and (not worst or r.behind > worst.behind) then worst = r end
+    end
+    local lead, good
+    if worn == 0 then
+        lead, good = "You wear no gear the add-on can judge", false
+    elseif behindN == 0 then
+        lead, good = "Your gear is on level", true
+    else
+        lead = plural(behindN, "piece is", "pieces are") .. " behind your level"
+        if worst then lead = lead .. ", your " .. WEAPON_WORDS[worst.slot] .. " by " .. worst.behind .. " levels" end
+        good = false
+    end
+    if #st.broken > 0 then
+        st.summary = lead .. (good and ", but " or ", and ") .. plural(#st.broken, "piece is", "pieces are") .. " broken. Repair first."
+    elseif st.resurrectionSickness then
+        st.summary = lead .. ". Rest until Resurrection Sickness ends."
+    elseif #st.fillNow > 0 then
+        st.summary = lead .. ". Equip " .. st.fillNow[1].item .. " from your bags."
+    elseif #st.low > 0 then
+        st.summary = lead .. (good and ", but " or ", and ") .. plural(#st.low, "piece is", "pieces are") .. " nearly broken. Repair soon."
+    else
+        st.summary = lead .. "."
+    end
+    return st
 end

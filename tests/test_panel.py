@@ -1137,6 +1137,57 @@ class PlanMadeElsewhere(PanelTest):
             self.assertIn("basedOn", p.stderr, bad)
 
 
+class GearUpgradesFormat(PanelTest):
+    """Issue #62: the companion's upgrade options per gear slot, checked by the generator and carried
+    into the data add-on. The panel shows them once the owner has approved the mockup."""
+
+    GOOD = {"Ranged": [{"item": "Hunting Bow", "reason": "5.7 DPS against your 1.5; a straight upgrade.",
+                        "from": "bags", "how": "In your backpack now.", "tag": "game"},
+                       {"item": "Heavy Recurve Bow", "reason": "Better damage for Marksmanship.", "from": "vendor",
+                        "how": "Sold by the bowyer.", "cost": "28 silver", "tag": "lookup", "source": "example",
+                        "where": {"zone": "Testvale", "x": 40.2, "y": 51.0, "label": "Bowyer"}}],
+            "Chest": [{"item": "Guardian Armor", "reason": "Twice your armor.", "from": "crafted",
+                       "how": "Leatherworking 175, recipe from the trainer.", "tag": "classic"}]}
+
+    def gen(self, upgrades):
+        d = tempfile.mkdtemp()
+        src, out = os.path.join(d, "plans.json"), os.path.join(d, "AICompanion_Data.lua")
+        with open(src, "w", encoding="utf-8") as fh:
+            json.dump({"characters": {"Testchar": {"headline": "Plan.", "upgrades": upgrades}}}, fh)
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "companion/gen_data.py"), src, out],
+                           capture_output=True, text=True)
+        return p, (open(out, encoding="utf-8").read() if p.returncode == 0 else "")
+
+    def test_upgrades_reach_the_data_add_on(self):
+        p, text = self.gen(self.GOOD)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('["upgrades"]', text)
+        self.assertIn('"Heavy Recurve Bow"', text)
+        g = self.game(data_source=text)
+        plan = to_py(g.lua.eval("AICompanionPlans.characters.Testchar.upgrades"))
+        self.assertEqual(plan["Ranged"][1]["where"]["label"], "Bowyer")
+        self.open(g)                       # the panel opens with them present
+
+    def test_generator_refuses_a_malformed_upgrade(self):
+        one = dict(self.GOOD["Ranged"][0])
+        bad = [
+            ["not a map"],
+            {"Shirt": [one]},                                            # not a gear slot
+            {"Ranged": one},                                             # not a list
+            {"Ranged": [dict(one, **{"from": "mailbox"})]},              # unknown way to get it
+            {"Ranged": [dict(one, item="")]},
+            {"Ranged": [dict(one, reason="x" * 161)]},
+            {"Ranged": [dict(one, tag="maybe")]},
+            {"Ranged": [dict(one, colour="red")]},                       # unknown field
+            {"Ranged": [dict(one), dict(one), dict(one), dict(one)]},    # more than three
+            {"Ranged": [dict(one, where={"zone": "Testvale", "x": 140, "y": 1})]},
+        ]
+        for b in bad:
+            p, _ = self.gen(b)
+            self.assertNotEqual(p.returncode, 0, b)
+            self.assertTrue("upgrades" in p.stderr or "where" in p.stderr, (b, p.stderr))
+
+
 class WaypointButton(PanelTest):
     """Issue #45: a Waypoint button on an opened step with a place: TomTom's arrow, or the game's own map pin."""
 

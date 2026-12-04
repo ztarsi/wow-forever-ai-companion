@@ -5,7 +5,7 @@
 
 local ADDON_NAME, ns = ...
 ns = type(ns) == "table" and ns or {}
-local VERSION = "0.18.1"
+local VERSION = "0.19.0"
 local PREFIX = "|cff66ccffAI Companion|r: "
 
 local DB            -- AICompanionDB once loaded
@@ -748,6 +748,22 @@ end
 
 local applyDefaultGoals    -- defined with the goals (issue #57); runs after each snapshot
 
+-- Gear status (issue #62), from the built-in rules: kept with the snapshot for the companion and
+-- the panel, and each warning the last snapshot did not have is said once in the chat.
+local function checkGear(old, snap)
+    local Rules = type(AICompanionRules) == "table" and AICompanionRules or nil
+    if not Rules or type(Rules.gearStatus) ~= "function" then return end
+    local st = Rules.gearStatus(DB, charKey)
+    if type(st) ~= "table" then return end
+    snap.gear = st
+    local before = {}
+    local was = type(old) == "table" and type(old.gear) == "table" and old.gear.warnings or nil
+    for _, w in ipairs(type(was) == "table" and was or {}) do before[w] = true end
+    for _, w in ipairs(st.warnings or {}) do
+        if not before[w] then print(PREFIX .. w) end
+    end
+end
+
 local function takeSnapshot(reason)
     if not DB or not charKey then return nil end
     if not worldDataReady() then
@@ -778,6 +794,8 @@ local function takeSnapshot(reason)
         end
     end
     store.snapshot = snap
+    local okGear, gearErr = pcall(checkGear, old, snap)
+    if not okGear then snap.errors.gear = tostring(gearErr) end
     if applyDefaultGoals then
         local okGoals, goalsErr = pcall(applyDefaultGoals, store, snap)
         if not okGoals then snap.errors.goals = tostring(goalsErr) end
@@ -1022,6 +1040,12 @@ local function buildSummary(snap)
         end
     end
     add("")
+    local gear = type(snap.gear) == "table" and snap.gear or nil
+    if gear and gear.summary then
+        add("GEAR: " .. tostring(gear.summary))
+        for _, w in ipairs(gear.warnings or {}) do add("  ! " .. tostring(w)) end
+        add("")
+    end
     add("EQUIPMENT")
     for _, it in ipairs(snap.equipment or {}) do
         add(("  %s: %s [%s]"):format(tostring(it.slotName), tostring(it.name), tostring(it.qualityName)))
@@ -1470,6 +1494,7 @@ local ADVICE_LABEL = {
     carry   = { "Keep in bags", 1, 1, 1 },
     keep    = { "Keep in bags", 1, 1, 1 },
     check   = { "Ask me first", 1, 0.5, 0.4 },
+    repair  = { "Repair now", 1, 0.5, 0.4 },
 }
 
 -- The companion's recommendation for this item on the character you are playing.

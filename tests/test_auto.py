@@ -185,6 +185,35 @@ class GoalChanges(AutoTest):
         s = core.summarize("Testchar@Testrealm", {"goals": {"main": {"name": "Priest"}}}, {}, core.Config())
         self.assertEqual(s["aims"], "")
 
+    def gear_summary(self, *pieces):
+        eq = [{"slotName": slot, "name": name, "durability": cur, "durabilityMax": 50} for slot, name, cur in pieces]
+        return core.summarize("Testchar@Testrealm", {"snapshot": {"character": {"level": 20}, "equipment": eq}}, {},
+                              core.Config())
+
+    def test_a_piece_that_breaks_is_a_change(self):
+        """Issue #62: a piece reaching 0 durability changes the advice, even after it was already low."""
+        low = self.gear_summary(("Chest", "Worn Vest", 10), ("Ranged", "Worn Shortbow", 40))
+        broken = self.gear_summary(("Chest", "Worn Vest", 0), ("Ranged", "Worn Shortbow", 40))
+        self.assertEqual(core.changes(low, broken, set(), core.Config()),
+                         [("broken", "Testchar's Chest is broken (0 durability)")])
+        fine = self.gear_summary(("Chest", "Worn Vest", 50), ("Ranged", "Worn Shortbow", 40))
+        self.assertEqual(core.changes(fine, broken, set(), core.Config()),
+                         [("broken", "Testchar's Chest is broken (0 durability)")])
+
+    def test_a_slot_left_empty_is_a_change(self):
+        both = self.gear_summary(("Chest", "Worn Vest", 50), ("Ranged", "Worn Shortbow", 40))
+        one = self.gear_summary(("Chest", "Worn Vest", 50))
+        self.assertEqual(core.changes(both, one, set(), core.Config()),
+                         [("gear_empty", "Testchar's Ranged slot is now empty")])
+        self.assertNotIn("gear_empty", core.QUIET)
+        self.assertNotIn("broken", core.QUIET)
+
+    def test_a_state_from_before_the_broken_list_is_a_baseline(self):
+        broken = self.gear_summary(("Chest", "Worn Vest", 0))
+        old = dict(broken)
+        old.pop("broken")
+        self.assertEqual(core.changes(old, broken, set(), core.Config()), [])
+
     def test_putting_a_step_off_starts_nothing(self):
         """"Do later" changes only the order on the panel, which already shows it; no run is paid for it."""
         store = {"snapshot": {"character": {"level": 20}}}

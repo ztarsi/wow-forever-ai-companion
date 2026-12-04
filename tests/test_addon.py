@@ -1634,5 +1634,82 @@ class ReloadReminder(GameTest):
         self.assertTrue(self.reminded(g))
 
 
+class GearCheck(GameTest):
+    """Issue #62: every snapshot says how far behind the gear is and what is broken, and the chat
+    warns once about broken gear, Resurrection Sickness and an empty slot the bags can fill."""
+
+    def gear(self, g):
+        return g.char()["snapshot"]["gear"]
+
+    def warned(self, g, text):
+        return sum(1 for line in g.chat() if text in line)
+
+    def test_snapshot_records_gear_status(self):
+        g = self.game()
+        st = self.gear(g)
+        self.assertEqual(st["summary"], "2 pieces are behind your level, your ranged weapon by 19 levels.")
+        ranged = next(s for s in st["slots"] if s["slot"] == "Ranged")
+        self.assertEqual((ranged["item"], ranged["verdict"]), ("Worn Shortbow", "far behind"))
+
+    def test_broken_gear_warns_once(self):
+        w = W.world()
+        w["durability"] = {5: [0, 60], 18: [0, 40]}
+        g = self.game(w)
+        self.assertEqual(self.warned(g, "Your ranged weapon is broken. Repair it."), 1)
+        self.assertEqual(self.warned(g, "Broken: Chest. Repair first."), 1)
+        self.assertIn("2 pieces are broken. Repair first.", self.gear(g)["summary"])
+        g.slash("/aic")
+        self.assertEqual(self.warned(g, "Your ranged weapon is broken. Repair it."), 1)
+        g.slash("/aic save")    # the reload starts a fresh chat; the saved snapshot already had the warning
+        self.assertEqual(self.warned(g, "Your ranged weapon is broken. Repair it."), 0)
+        self.assertIn("Your ranged weapon is broken. Repair it.", self.gear(g)["warnings"])
+
+    def test_warns_again_after_a_repair_and_a_new_break(self):
+        w = W.world()
+        w["durability"] = {5: [0, 60]}
+        g = self.game(w)
+        g.set("durability", {5: [60, 60]})
+        g.slash("/aic")
+        self.assertFalse(self.gear(g)["broken"])
+        g.set("durability", {5: [0, 60]})
+        g.slash("/aic")
+        self.assertEqual(self.warned(g, "Broken: Chest. Repair first."), 2)
+
+    def test_resurrection_sickness_warns(self):
+        g = self.game()
+        g.set("debuffs", [{"name": "Resurrection Sickness", "spellId": 15007}])
+        g.slash("/aic")
+        self.assertEqual(self.warned(g, "Resurrection Sickness: rest until it ends."), 1)
+        self.assertTrue(self.gear(g)["resurrectionSickness"])
+
+    def test_empty_slot_the_bags_can_fill(self):
+        w = W.world()
+        w["equipment"] = {5: W.VEST}
+        g = self.game(w)
+        self.assertEqual(self.warned(g, "Equip Hunting Bow from your bags: your ranged slot is empty."), 1)
+
+    def test_nothing_wrong_says_nothing(self):
+        g = self.game()
+        self.assertFalse(any("Repair" in l or "Equip " in l for l in g.chat()))
+
+    def test_broken_piece_tooltip_says_repair(self):
+        w = W.world()
+        w["durability"] = {5: [0, 60]}
+        g = self.game(w)
+        lines = g.hover(W.VEST)
+        self.assertEqual(lines[1], ("AI Companion: Repair now", "rule"))
+        self.assertEqual(lines[2][0], "Broken (0 durability). Repair it now.")
+
+    def test_copy_text_has_the_gear_summary(self):
+        w = W.world()
+        w["durability"] = {5: [0, 60]}
+        g = self.game(w)
+        g.slash("/aic copy")
+        text = g.lua.eval("AICompanionCopyFrame.editBox.text")
+        self.assertIn("GEAR: 2 pieces are behind your level, your ranged weapon by 19 levels, and 1 piece is broken. "
+                      "Repair first.", text)
+        self.assertIn("  ! Broken: Chest. Repair first.", text)
+
+
 if __name__ == "__main__":
     unittest.main()
