@@ -19,8 +19,29 @@ if "--version" in sys.argv:
     print("9.9.9 (stand-in)"); sys.exit(0)
 if os.path.exists(os.path.join(home, "claude_fails")):
     print(json.dumps({"is_error": True, "result": "failed", "subtype": "error_during_execution"})); sys.exit(1)
+# Issue #65: what the unattended run could see, and what it did to the plan.
+extract = os.path.join(os.getcwd(), ".automation-snapshot.json")
+seen = json.load(open(extract, encoding="utf-8")) if os.path.exists(extract) else None
+with open(os.path.join(home, "claude_saw.json"), "w") as f:
+    json.dump(seen, f)
+mode_path = os.path.join(home, "claude_mode")
+mode = open(mode_path).read() if os.path.exists(mode_path) else "update"
+result = "Advice updated. Type /reload."
+plan = json.load(open("plans.json"))
+if mode == "noop":
+    result = "I didn't change plans.json. I couldn't read the snapshot in this unattended run."
+elif mode == "reformat":
+    json.dump(plan, open("plans.json", "w"), indent=4)
+else:
+    count_path = os.path.join(home, "claude_count")
+    count = int(open(count_path).read()) + 1 if os.path.exists(count_path) else 1
+    open(count_path, "w").write(str(count))
+    plan["characters"].setdefault("Testchar", {})["headline"] = "Plan update %d by the stand-in." % count
+    json.dump(plan, open("plans.json", "w"))
+if mode == "helper":
+    open("aic_read_tmp.py", "w").write("print('helper')")
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 4,
-                  "result": "Advice updated. Type /reload.", "total_cost_usd": 0.12,
+                  "result": result, "total_cost_usd": 0.12,
                   "usage": {"input_tokens": 10, "output_tokens": 500, "cache_read_input_tokens": 90000,
                             "cache_creation_input_tokens": 8000}}))
 '''
@@ -123,6 +144,10 @@ class AutoTest(unittest.TestCase):
 
     def store(self):
         return core.Store(self.cfg())
+
+    def mode(self, name):
+        with open(os.path.join(self.home, "claude_mode"), "w") as f:
+            f.write(name)
 
     def claude_args(self):
         p = os.path.join(self.home, "claude_args.json")
@@ -251,6 +276,104 @@ class GoalChanges(AutoTest):
         self.assertTrue(notes, buf.getvalue())
         self.assertIn("Testchar changed goals to: talents Shadow (was: talents Holy): advice updated for the new goals.",
                       notes[0][1])
+
+
+class UnattendedRun(AutoTest):
+    """Issue #65: on Windows without Git for Windows the AI has no Bash tool, so it could not run
+    Python to read the save; the run changed nothing and was still reported as an update."""
+
+    def trigger(self, mode="update"):
+        self.mode(mode)
+        self.decide()
+        self.write(level=22)
+        notes = []
+        core.decide(self.cfg(), "now", notify=lambda *a: notes.append(a), out=lambda *a: None)
+        return notes
+
+    def saw(self):
+        with open(os.path.join(self.home, "claude_saw.json")) as f:
+            return json.load(f)
+
+    def test_the_watcher_reads_the_save_for_the_ai(self):
+        self.trigger()
+        seen = self.saw()
+        self.assertIsNotNone(seen, "the snapshot is handed over as JSON beside the plan")
+        char = seen["characters"]["Testchar@Testrealm"]
+        self.assertEqual(char["snapshot"]["character"]["level"], 22)
+        self.assertEqual(char["snapshot"]["quests"][0]["title"], "Boar Trouble", "Lua lists become JSON lists")
+        self.assertFalse(os.path.exists(os.path.join(self.companion, ".automation-snapshot.json")),
+                         "and removed after the run")
+
+    def test_the_ai_needs_no_shell_or_python(self):
+        self.trigger()
+        args = self.claude_args()["args"]
+        allowed = args[args.index("--allowedTools") + 1:]
+        self.assertFalse([a for a in allowed if a.startswith("Bash")], allowed)
+        prompt = args[args.index("-p") + 1]
+        self.assertIn(".automation-snapshot.json", prompt)
+        self.assertNotIn("lupa", prompt)
+        self.assertIn("Do not run programs", prompt)
+
+    def test_a_run_that_changes_nothing_is_not_an_update(self):
+        with open(self.cfg().plans, "rb") as f:
+            before = f.read()
+        notes = self.trigger("noop")
+        rec = self.store().runs()[-1]
+        self.assertFalse(rec["ok"])
+        self.assertEqual(rec["outcome"], "no change")
+        self.assertFalse(os.path.exists(self.cfg().data_lua), "nothing published")
+        with open(self.cfg().plans, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0][1].startswith("No update: the AI did not change your plan."), notes[0][1])
+        self.assertIn("couldn't read the snapshot", notes[0][1])
+        pending = self.store().load("pending.json", [])
+        self.assertEqual([c["kind"] for c in pending], ["level_up"], "the change is not lost")
+        with open(os.path.join(self.cfg().log_dir, "gatekeeper.log")) as f:
+            log = f.read()
+        self.assertIn("couldn't read the snapshot", log)
+        self.assertIn("AI run made no plan change", log)
+
+    def test_unchanged_changes_wait_for_a_new_one(self):
+        """The same changes are not paid for again until something new happens; then they go along."""
+        self.config_update(min_gap_hours=0)
+        self.trigger("noop")
+        self.mode("update")
+        self.decide()
+        self.write(level=22)                            # saved again, nothing new
+        self.decide()
+        self.assertEqual(len(self.store().runs()), 1)
+        self.write(level=23)
+        self.decide()
+        self.assertEqual(len(self.store().runs()), 2)
+        prompt = self.claude_args()["args"][self.claude_args()["args"].index("-p") + 1]
+        self.assertIn("reached level 22", prompt)
+        self.assertIn("reached level 23", prompt)
+        self.assertEqual(self.store().load("pending.json", None), [])
+        self.assertTrue(os.path.exists(self.cfg().data_lua))
+
+    def test_a_reformatted_but_identical_plan_is_no_change(self):
+        self.trigger("reformat")
+        self.assertEqual(self.store().runs()[-1]["outcome"], "no change")
+        self.assertFalse(os.path.exists(self.cfg().data_lua))
+
+    def test_files_the_run_leaves_behind_are_removed(self):
+        mine = os.path.join(self.companion, "my notes.txt")
+        with open(mine, "w") as f:
+            f.write("the player's own file")
+        self.trigger("helper")
+        self.assertFalse(os.path.exists(os.path.join(self.companion, "aic_read_tmp.py")))
+        self.assertTrue(os.path.exists(mine), "files that were there before stay")
+        self.assertEqual(self.store().runs()[-1]["removed_files"], ["aic_read_tmp.py"])
+        self.assertTrue(os.path.exists(self.cfg().data_lua), "the plan update itself still goes out")
+
+    def config_update(self, **values):
+        p = os.path.join(self.home, "config.json")
+        with open(p) as f:
+            config = json.load(f)
+        config.update(values)
+        with open(p, "w") as f:
+            json.dump(config, f)
 
 
 class FindsThings(AutoTest):

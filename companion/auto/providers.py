@@ -65,8 +65,9 @@ class Claude:
     def command(self, cfg, prompt, web):
         allowed = ["Read", "Glob", "Grep",
                    "Edit(%s/**)" % rule_path(cfg["companion_dir"]),
-                   "Write(%s/**)" % rule_path(cfg["companion_dir"]),
-                   "Bash(%s:*)" % shell_path(cfg["python"]), 'Bash("%s":*)' % shell_path(cfg["python"])]
+                   "Write(%s/**)" % rule_path(cfg["companion_dir"])]
+        # No shell: the watcher reads the save for the AI (issue #65). On Windows without Git for
+        # Windows Claude Code has no Bash tool, so a Bash rule could never be approved there.
         if web:
             allowed += ["WebSearch", "WebFetch"]
         cmd = list(cfg["claude_cmd"]) + ["-p", prompt, "--output-format", "json", "--model", cfg["model"],
