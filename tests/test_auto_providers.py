@@ -35,7 +35,12 @@ else:
     count_path = os.path.join(home, "codex_count")
     count = int(open(count_path).read()) + 1 if os.path.exists(count_path) else 1
     open(count_path, "w").write(str(count))
-    plan["characters"]["Testchar"] = {"headline": "Your next step is in town (update %d)." % count}
+    # Issue #67: a proper update reconciles each character the watcher handed over.
+    seen = json.load(open(".automation-snapshot.json", encoding="utf-8"))["characters"]
+    snap = seen["Testchar@Testrealm"]["snapshot"]
+    plan["characters"]["Testchar"] = {
+        "headline": "Your next step is in town (update %d): %s." % (count, ", ".join(q["title"] for q in snap["quests"])),
+        "basedOn": {"zone": snap["location"]["zone"], "snapshot": snap["takenAtText"]}}
     if mode == "bad_tip":
         plan["characters"]["Testchar"]["items"] = {"Test Item": {"action": "carry", "tip": "x" * 49}}
     json.dump(plan, open("plans.json", "w"))
@@ -103,7 +108,7 @@ class CodexAutomation(AutoTest):
         self.assertEqual(self.store().load("pending.json", None), [])
         with open(self.cfg().data_lua) as f:
             data = f.read()
-        self.assertIn("Your next step is in town (update 1).", data)
+        self.assertIn("Your next step is in town (update 1): Boar Trouble.", data)
         self.assertIn("automatic = true", data, "watcher-published data turns on the in-game reminder")
         self.assertIn("Fully restart", notifications[0][1])
         self.assertFalse(os.path.exists(self.cfg().running_marker))
@@ -229,11 +234,10 @@ class CodexAutomation(AutoTest):
         lines = []
         core.report(self.cfg(), out=lines.append)
         report = "\n".join(lines)
-        self.assertIn("cost unavailable", report)
-        self.assertNotIn("$0.000", report)
-        self.assertIn("100 input + 15 output", report)
+        self.assertNotIn("$", report, "Codex reports no cost; nothing in dollars")
+        self.assertIn("15 output, 20 new input, 80 re-read from cache tokens per run", report)
         self.assertIn("providers: codex: 1 runs", report)
-        self.assertIn("no dollar cap supported", report)
+        self.assertIn("no turn cap supported by Codex CLI", report)
 
     def test_timeout_retains_changes_and_removes_marker(self):
         self.decide()

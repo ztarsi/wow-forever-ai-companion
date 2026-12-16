@@ -55,7 +55,7 @@ def version_checks(provider, cfg):
 
 class Claude:
     name, label = "claude", "Claude Code"
-    default_model, model_setting, supports_dollar_cap = "sonnet", "model", True
+    default_model, model_setting, supports_dollar_cap, supports_turn_cap = "sonnet", "model", True, True
     check_note = None
     setup = "install Claude Code and sign in once (it needs a paid Claude plan)"
 
@@ -73,6 +73,8 @@ class Claude:
         cmd = list(cfg["claude_cmd"]) + ["-p", prompt, "--output-format", "json", "--model", cfg["model"],
                                         "--no-session-persistence", "--add-dir", cfg["game_dir"],
                                         "--add-dir", cfg.tools, "--allowedTools", *allowed]
+        if cfg.get("max_turns_per_run"):
+            cmd += ["--max-turns", str(cfg["max_turns_per_run"])]
         if cfg.get("max_budget_usd_per_run"):
             cmd += ["--max-budget-usd", str(cfg["max_budget_usd_per_run"])]
         return cmd, None
@@ -92,8 +94,8 @@ class Claude:
 class Codex:
     name, label = "codex", "Codex CLI"
     # Do not force a paid-only model or pass Claude's legacy 'sonnet' setting to Codex.
-    default_model, model_setting, supports_dollar_cap = None, "codex_model", False
-    check_note = "Codex has no dollar cap flag; daily/gap limits apply. API-key auth is separately billed."
+    default_model, model_setting, supports_dollar_cap, supports_turn_cap = None, "codex_model", False, False
+    check_note = "Codex has no per-run turn or dollar cap; daily/gap limits apply. API-key auth is separately billed."
     setup = "install the Codex CLI and sign in with codex login; CLI/model access depends on your plan"
 
     def checks(self, cfg):

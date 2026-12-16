@@ -21,7 +21,10 @@ DEFAULTS = {
     "model": "sonnet",        # legacy Claude setting; Codex uses codex_model
     "codex_model": None,       # use the CLI/account default unless explicitly selected
     "codex_cmd": None,
-    "max_budget_usd_per_run": 0.75,
+    "max_turns_per_run": 40,          # Claude only; a full reconciliation (issue #67) took up to 29 turns partly done
+    "max_budget_usd_per_run": None,   # Claude only; a dollar cap for API-key sign-ins, off unless set
+    "show_cost": None,                # pay-per-use dollar equivalent: None shows it only with ANTHROPIC_API_KEY
+    "reconcile_max_characters": 2,   # characters one run brings up to date, so one run's cost stays bounded
     "debounce_seconds": 30,
     "durability_warn_percent": 25,
     "bags_nearly_full_free_slots": 4,
@@ -261,8 +264,12 @@ NEEDS = {
     "merchants": ["merchants"],
 }
 ALWAYS = ["snapshot.takenAtText", "snapshot.character", "snapshot.location"]
+# Every update reconciles the whole character plan with the newest save (issue #67), so every
+# excerpt has what the plan is checked against: quests, gear, bags, professions, talents, goals.
+RECONCILE = ["snapshot.quests", "snapshot.questWatches", "snapshot.gear", "snapshot.equipment", "snapshot.bags",
+             "snapshot.skills", "snapshot.talents", "goals", "later"]
 # Above this many characters the excerpt stays in the file only, to keep one run's cost bounded.
-PROMPT_SAVE_LIMIT = 40000
+PROMPT_SAVE_LIMIT = 120000
 
 
 def brief_items(v):
@@ -274,24 +281,51 @@ def brief_items(v):
     return v
 
 
-def read_save_for(cfg, pending):
-    """The characters the pending changes concern (all, for changes from older versions), as
-    plain JSON data, and the excerpt of them those changes need."""
+def based_on(entry):
+    """The save time a character's plan was made from, or None."""
+    b = entry.get("basedOn") if isinstance(entry, dict) else None
+    return b.get("snapshot") if isinstance(b, dict) else None
+
+
+def taken_at(store):
+    s = store.get("snapshot") if isinstance(store, dict) else None
+    return s.get("takenAtText") if isinstance(s, dict) else None
+
+
+def choose_characters(cfg, chars, pending, plan):
+    """The characters this run brings up to date (issue #67): those with pending changes (all, for
+    changes from older versions), then those whose plan is older than their newest save, oldest
+    plan first, up to reconcile_max_characters in all. Returns them and the out-of-date ones left."""
+    keys = {c.get("character") for c in pending}
+    saved = sorted(k for k, v in chars.items() if isinstance(v.get("snapshot"), dict))
+    chosen = saved if None in keys else sorted(k for k in keys if k in chars)
+    plans = (plan or {}).get("characters") or {}
+    stale = [k for k in saved if k not in chosen and isinstance(plans.get(k.split("@")[0]), dict)
+             and based_on(plans[k.split("@")[0]]) != taken_at(chars[k])]
+    stale.sort(key=lambda k: based_on(plans[k.split("@")[0]]) or "")
+    room = max(0, int(cfg.get("reconcile_max_characters") or 0) - len(chosen))
+    return chosen + stale[:room], stale[room:]
+
+
+def read_save_for(cfg, pending, plan=None):
+    """The characters this run brings up to date, as plain JSON data, and the excerpt of them for
+    the prompt: the whole character plan's parts, plus what each pending change needs."""
     db = load_db(cfg.saved_variables)
     chars = {k: v for k, v in (db.get("characters") or {}).items() if isinstance(v, dict)}
-    keys = {c.get("character") for c in pending}
-    if None not in keys:
-        chars = {k: v for k, v in chars.items() if k in keys}
-    chars = plain(chars)
+    chosen, left = choose_characters(cfg, chars, pending, plan)
+    chars = plain({k: chars[k] for k in chosen})
     questions = plain([q for q in lst(db.get("questions")) if isinstance(q, dict) and q.get("character") in chars])
     full = {"characters": chars, "questions": questions}
-    excerpt = {}
+    plans = (plan or {}).get("characters") or {}
+    excerpt, targets = {}, []
     for key, store in chars.items():
         kinds = {c["kind"] for c in pending if c.get("character") in (key, None)}
-        if not kinds:
-            continue
+        entry = plans.get(key.split("@")[0])
+        targets.append("%s: %s; newest save %s" % (
+            key, "plan made from the save of %s" % (based_on(entry) or "an unknown time") if isinstance(entry, dict)
+            else "no plan yet", taken_at(store) or "unknown"))
         part = {}
-        for need in ALWAYS + sorted({n for k in kinds for n in NEEDS.get(k, [])}):
+        for need in ALWAYS + sorted(set(RECONCILE) | {n for k in kinds for n in NEEDS.get(k, [])}):
             where, _, name = need.rpartition(".")
             source = store.get("snapshot") if where else store
             if isinstance(source, dict) and source.get(name) is not None:
@@ -302,14 +336,93 @@ def read_save_for(cfg, pending):
         excerpt[key] = part
     if any(c["kind"] == "question" for c in pending) and questions:
         excerpt["questions"] = questions
-    return full, excerpt
+    return {"full": full, "excerpt": excerpt, "chosen": chosen, "left": left, "targets": targets}
 
 
-def write_extract(cfg, pending):
-    """Write the whole of the characters concerned beside the plan; return the excerpt."""
-    full, excerpt = read_save_for(cfg, pending)
-    atomic_write(snapshot_extract(cfg), json.dumps(full, indent=1, ensure_ascii=False, default=str) + "\n")
-    return excerpt
+def write_extract(cfg, pending, plan=None):
+    """Write the whole of the characters this run brings up to date beside the plan."""
+    save = read_save_for(cfg, pending, plan)
+    atomic_write(snapshot_extract(cfg), json.dumps(save["full"], indent=1, ensure_ascii=False, default=str) + "\n")
+    return save
+
+
+# ------------------------------------------------------------------ checking the AI's plan (issue #67)
+
+def norm(text):
+    """Text compared loosely: case, curly quotes and spacing aside."""
+    t = str(text).lower()
+    for a, b in (("\u2019", "'"), ("\u2018", "'"), ("\u201c", '"'), ("\u201d", '"')):
+        t = t.replace(a, b)
+    return " ".join(t.split())
+
+
+def plan_text(v):
+    """Every word of a character's plan, keys included (item notes are keyed by item name)."""
+    if isinstance(v, dict):
+        return " ".join("%s %s" % (k, plan_text(x)) for k, x in v.items())
+    if isinstance(v, list):
+        return " ".join(plan_text(x) for x in v)
+    return str(v) if v is not None else ""
+
+
+def quest_rules(v):
+    """The quest titles the plan's done rules wait for, nested "all" rules included."""
+    if isinstance(v, dict):
+        if isinstance(v.get("questDone"), str):
+            yield v["questDone"]
+        for x in v.values():
+            yield from quest_rules(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from quest_rules(x)
+
+
+def owned_items(store):
+    s = store.get("snapshot") or {}
+    bank = store.get("bank") if isinstance(store.get("bank"), dict) else {}
+    names = [e.get("name") for e in lst(s.get("equipment")) if isinstance(e, dict)]
+    for b in lst(s.get("bags")) + lst(bank.get("bags")):
+        if isinstance(b, dict):
+            names += [i.get("name") for i in lst(b.get("items")) if isinstance(i, dict)]
+    return {norm(n) for n in names if n}
+
+
+def check_plan(plan, full, chosen):
+    """What visibly shows the AI did not bring a character up to date. Problems are certain from
+    the save alone and stop publication; notes may be right (a quest to pick up) and are reported."""
+    problems, notes = [], []
+    for key in chosen:
+        store = full["characters"].get(key) or {}
+        snap = store.get("snapshot") or {}
+        name = key.split("@")[0]
+        p = (plan.get("characters") or {}).get(name)
+        if not isinstance(p, dict):
+            notes.append("%s has no plan yet" % name)
+            continue
+        taken = snap.get("takenAtText")
+        if taken and based_on(p) != taken:
+            problems.append('%s: basedOn is "%s", not the newest save (%s)' % (name, based_on(p), taken))
+        text = norm(plan_text(p))
+        active = {norm(q["title"]): q["title"] for q in lst(snap.get("quests"))
+                  if isinstance(q, dict) and isinstance(q.get("title"), str)}
+        missing = [t for n, t in active.items() if n not in text]
+        if missing:
+            problems.append("%s: active quest(s) named nowhere in the plan: %s" % (name, ", ".join(missing)))
+        cq = snap.get("completedQuests")
+        done = ({norm(q["title"]) for q in lst(cq.get("quests")) if isinstance(q, dict) and isinstance(q.get("title"), str)}
+                if isinstance(cq, dict) else None)
+        for t in sorted(set(quest_rules(p))):
+            if norm(t) in active:
+                continue
+            if done is not None and norm(t) in done:
+                problems.append('%s: a step waits for "%s", which is already done' % (name, t))
+            else:
+                notes.append('%s: a step waits for "%s", not in the quest log' % (name, t))
+        owned = owned_items(store)
+        for item in sorted(p["items"]) if isinstance(p.get("items"), dict) else []:
+            if norm(item) not in owned:
+                notes.append('%s: item note for "%s", not in the bags, bank or gear' % (name, item))
+    return problems, notes
 
 
 def excerpt_text(excerpt):
@@ -481,20 +594,26 @@ rule_path = providers.rule_path
 shell_path = providers.shell_path
 
 
-def prompt_for(cfg, pending, excerpt=None):
+def prompt_for(cfg, pending, excerpt=None, targets=None, last_check=None):
     kinds = {c["kind"] for c in pending}
     web = sorted(kinds & set(cfg["web_research_on"]))
+    tags = ("Tag a fact `game` only when the save shows it; a fact you did not look up and cannot see in "
+            "the save is `unverified`.")
     research = ("You may use web search, only for what these changes need: %s. Label every source as Forever "
-                "or not, as the guide says." % ", ".join(web)) if web else \
-        "Do not use web search. Work from plans.json and the snapshot."
+                "or not, as the guide says. %s" % (", ".join(web), tags)) if web else \
+        "Do not use web search. Work from plans.json and the snapshot. " + tags
     inline = excerpt_text(excerpt)
     if inline:
-        save_part = ("   The parts these changes need, by character (items' links and tooltip lines left out):\n"
+        save_part = ("   These characters from the save (items' links and tooltip lines left out):\n"
                      "```json\n%s\n```\n" % inline)
     elif excerpt:
-        save_part = "   The parts these changes need are too large to include here.\n"
+        save_part = "   These characters' parts of the save are too large to include here.\n"
     else:
         save_part = ""
+    who = "".join("   - %s\n" % t for t in targets or []) or "   - every character the changes above name\n"
+    if last_check:
+        who += ("   The last automatic update was not published because: %s. Fix these too.\n"
+                % "; ".join(last_check))
     text = """You are the player's WoW Forever AI companion, running automatically after the game saved. Follow the guide at {guide} (read only the sections you need).
 
 What changed since the last automatic update (found by a script):
@@ -504,8 +623,14 @@ Do this:
 1. Read {plans}. The watcher has already read the game's save for you. Do not run programs or write scripts.
 {save_part}   Anything else from the save is in {extract} as indented JSON, one entry per character
    (snapshot, bank, recipes, trainers, merchants, goals): search it for what you need; do not read it whole.
-2. Update only the affected parts of plans.json (next steps, quests, gear, professions, items, answers to questions). Leave the rest as it is.
-3. Read plans.json back and check it. Keep every other character and existing step ID.
+2. Bring each of these characters fully up to date with its newest save, as rule 14 of the guide says:
+{who}   For each one, confirm, correct or remove every step, the headline, profession notes, upgrades, item notes,
+   talents and bag notes, and answer the player's questions. Remove a step whose quest is no longer in the log,
+   unless the player put it off with Do later and it is still possible. Place every active quest. Order the steps
+   from where the player stands now. Only then set basedOn to the newest save's zone and takenAtText.
+   The watcher refuses to publish the plan when a character's basedOn is not its newest save, when an active
+   quest is named nowhere in its plan, or when a step waits for a quest already done.
+3. Read plans.json back and check it. Keep every other character, and the ID of every step that stays.
 4. Stop after updating plans.json. The Python watcher will validate it, generate the data add-on,
    verify the generated file and notify the player. Do not edit the game folder or run gen_data.py.
 
@@ -519,12 +644,13 @@ plans.json: the watcher deletes anything else this run leaves in the folder. The
 Finish with two to four plain sentences describing the plan changes. Do not claim the game has been updated yet.""".format(
         guide=shell_path(os.path.join(TOOLS, "SKILL.md")), changes="\n".join("- " + c["text"] for c in pending),
         plans=shell_path(cfg.plans), extract=shell_path(snapshot_extract(cfg)), research=research,
-        save_part=save_part)
+        save_part=save_part, who=who)
     return text, bool(web)
 
 
-def run_ai(cfg, store, pending, excerpt=None):
-    prompt, web = prompt_for(cfg, pending, excerpt)
+def run_ai(cfg, store, pending, save=None):
+    save = save or {}
+    prompt, web = prompt_for(cfg, pending, save.get("excerpt"), save.get("targets"), store.load("last_check.json", None))
     cmd, stdin = cfg.provider.command(cfg, prompt, web)
     started = now()
     atomic_write(cfg.running_marker, "%d %s\n" % (os.getpid(), stamp(started)))
@@ -547,8 +673,10 @@ def run_ai(cfg, store, pending, excerpt=None):
            **{k: res.get(k) for k in ("cost_usd", "turns", "input_tokens", "output_tokens",
                                       "cache_read_tokens", "cache_write_tokens", "subtype")},
            "ok": code == 0 and bool(res.get("ok")), "kinds": sorted({c["kind"] for c in pending})}
+    usage = "; ".join(x for x in (usage_text(rec), cost_text(cfg, rec)) if x)
     atomic_write(os.path.join(cfg.log_dir, "last_result.txt"),
-                 (res.get("result") or out or "") + ("\n\n[stderr]\n" + err if err else ""))
+                 (res.get("result") or out or "") + ("\n\n[stderr]\n" + err if err else "")
+                 + "\n\n[usage] " + usage + "\n")
     return rec, res.get("result") or ""
 
 
@@ -577,6 +705,68 @@ def same_plan(before, path):
         return json.loads(after) == json.loads(before)
     except ValueError:
         return False
+
+
+def tokens_text(n):
+    """A token count in plain numbers: 512, 8.9k, 97k, 1.3M."""
+    if n < 1000:
+        return "%d" % n
+    if n < 10000:
+        return "%.1fk" % (n / 1000)
+    if n < 1000000:
+        return "%dk" % round(n / 1000)
+    return "%.1fM" % (n / 1000000)
+
+
+def usage_parts(rec):
+    """Turns, output, new input (fresh and written to cache) and re-read tokens; None when not reported."""
+    def get(*keys):
+        vals = [rec.get(k) for k in keys]
+        return None if all(v is None for v in vals) else sum(v or 0 for v in vals)
+    return (rec.get("turns"), get("output_tokens"), get("input_tokens", "cache_write_tokens"),
+            get("cache_read_tokens"))
+
+
+def usage_text(rec):
+    """The full breakdown for the log, last_result.txt and the report (issue #67)."""
+    turns, out_t, new_in, reread = usage_parts(rec)
+    parts = ["%d turns" % turns] if turns is not None else []
+    if (out_t, new_in, reread) == (None, None, None):
+        parts.append("tokens not reported")
+    else:
+        parts.append("tokens: %s output, %s new input, %s re-read from cache" % tuple(
+            tokens_text(v or 0) for v in (out_t, new_in, reread)))
+    return "; ".join(parts)
+
+
+def usage_brief(rec):
+    """One clause for the notification: 4 turns and 8.5k new tokens (90k re-read from cache)."""
+    turns, out_t, new_in, reread = usage_parts(rec)
+    if (out_t, new_in) == (None, None):
+        return "%d turns" % turns if turns is not None else ""
+    text = "%s new tokens" % tokens_text((out_t or 0) + (new_in or 0))
+    if reread:
+        text += " (%s re-read from cache)" % tokens_text(reread)
+    return ("%d turns and " % turns if turns is not None else "") + text
+
+
+def show_cost(cfg):
+    """Dollar figures are a pay-per-use equivalent, meaningful only for an API-key sign-in: on a
+    subscription a run draws on the plan's allowance instead (issue #67)."""
+    if cfg.get("show_cost") is not None:
+        return bool(cfg.get("show_cost"))
+    return cfg.provider.name == "claude" and bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
+def cost_text(cfg, rec):
+    if show_cost(cfg) and rec.get("cost_usd") is not None:
+        return "pay-per-use equivalent $%.2f" % rec["cost_usd"]
+    return ""
+
+
+def runs_today(store, at=None):
+    today = (at or now()).strftime("%Y-%m-%d")
+    return len([r for r in store.runs() if r.get("started", "").startswith(today)])
 
 
 def in_brief(text, limit=240):
@@ -719,10 +909,12 @@ def decide(cfg, mode, notify=None, out=print):
     if dry:
         out("pending %d; budget: %s" % (len(pending), block or "a run is allowed now"))
         try:
-            excerpt = read_save_for(cfg, pending)[1]
+            with open(cfg.plans, encoding="utf-8") as f:
+                save = read_save_for(cfg, pending, json.loads(f.read()))
         except Exception:
-            excerpt = None
-        out("\n--- prompt that would be sent ---\n" + prompt_for(cfg, pending, excerpt)[0])
+            save = {}
+        out("\n--- prompt that would be sent ---\n" + prompt_for(
+            cfg, pending, save.get("excerpt"), save.get("targets"), store.load("last_check.json", None))[0])
         return
     if block:
         return store.log("AI run deferred: %s" % block)
@@ -742,12 +934,15 @@ def decide(cfg, mode, notify=None, out=print):
             store.log("AI run skipped: existing plans.json is invalid: %s" % e)
             return
         try:
-            excerpt = write_extract(cfg, pending)
+            save = write_extract(cfg, pending, original)
         except Exception as e:                          # an unreadable save: no run to pay for
             store.log("AI run skipped: could not read the snapshot: %s" % e)
             return
         files = os.listdir(cfg["companion_dir"])
-        rec, said = run_ai(cfg, store, pending, excerpt)
+        rec, said = run_ai(cfg, store, pending, save)
+        used = usage_brief(rec)
+        used = " Used %s; run %d of %d today." % (used, runs_today(store) + 1, cfg["max_runs_per_day"]) if used \
+            else " Run %d of %d today." % (runs_today(store) + 1, cfg["max_runs_per_day"])
         removed = leave_only_plan(cfg, files)
         if removed:
             rec["removed_files"] = removed
@@ -763,7 +958,26 @@ def decide(cfg, mode, notify=None, out=print):
             why = in_brief(said) or "it gave no reason."
             store.log("AI run left plans.json unchanged; nothing published, changes kept pending. The AI said: " + why)
             if notify:
-                notify("AI Companion", "No update: the AI did not change your plan. " + why)
+                notify("AI Companion", "No update: the AI did not change your plan. " + why + used)
+            return
+        problems, notes = [], []
+        try:
+            with open(cfg.plans, encoding="utf-8") as f:
+                proposed = f.read()
+            problems, notes = check_plan(json.loads(proposed), save["full"], save["chosen"])
+        except (OSError, ValueError, AttributeError):
+            pass                                        # publish_plan names what is wrong with the file
+        if problems:
+            # The plan visibly misses part of the newest save: keep the old one (issue #67).
+            rec["ok"], rec["outcome"], rec["problems"] = False, "refused", problems
+            atomic_write(os.path.join(cfg.log_dir, "rejected_plan.json"), proposed)
+            atomic_write(cfg.plans, before)
+            store.save("pending.json", [dict(c, tried=True) for c in pending])
+            store.save("last_check.json", problems)
+            store.log("AI plan not published, changes kept pending: " + "; ".join(problems))
+            if notify:
+                notify("AI Companion", "Not published: the AI's plan was incomplete. "
+                       + in_brief("; ".join(problems)) + used)
             return
         try:
             message = publish_plan(cfg, store, before)
@@ -777,15 +991,28 @@ def decide(cfg, mode, notify=None, out=print):
             store.log("publication failed; restored plan, changes kept pending: %s" % e)
             return
         store.save("pending.json", [])
+        try:
+            os.remove(os.path.join(cfg.state_dir, "last_check.json"))
+        except OSError:
+            pass
+        if notes:
+            store.log("plan published; worth a look: " + "; ".join(notes))
+            message += " Check: " + in_brief("; ".join(notes), 160)
+        if save["left"]:
+            names = ", ".join(k.split("@")[0] for k in save["left"])
+            store.log("plans still older than their newest save: " + names)
+            message += " Still out of date: %s (with the next update)." % names
         build_dashboard(cfg, store)
         if notify:
-            notify("AI Companion", message)
+            notify("AI Companion", message + used)
     finally:
         if rec is not None:
             store.add_run(rec)
-            store.log("AI run %s in %ss, provider %s, est. cost %s, changes %s" % (
-                "ok" if rec["ok"] else "made no plan change" if rec.get("outcome") == "no change" else "FAILED",
-                rec["seconds"], rec["provider"], rec["cost_usd"], rec["kinds"]))
+            store.log("AI run %s in %ss, provider %s, %s, changes %s" % (
+                "ok" if rec["ok"] else "made no plan change" if rec.get("outcome") == "no change"
+                else "not published" if rec.get("outcome") == "refused" else "FAILED",
+                rec["seconds"], rec["provider"],
+                ", ".join(x for x in (usage_text(rec), cost_text(cfg, rec)) if x), rec["kinds"]))
         for leftover in (cfg.running_marker, snapshot_extract(cfg)):
             try:
                 os.remove(leftover)
@@ -797,43 +1024,62 @@ def decide(cfg, mode, notify=None, out=print):
 # ------------------------------------------------------------------ reports
 
 def report(cfg, out=print):
+    """Runs, turns and tokens per day (issue #67). Dollars only as a pay-per-use equivalent."""
     rs = Store(cfg).runs()
     if not rs:
         return out("no AI runs yet")
+    dollars = show_cost(cfg)
     days = {}
     for r in rs:
-        d = days.setdefault(r["started"][:10], {"runs": 0, "cost": 0.0, "in": 0, "out": 0, "failed": 0, "unknown_cost": 0})
+        d = days.setdefault(r["started"][:10], {"runs": 0, "failed": 0, "turns": 0, "turn_runs": 0, "out": 0,
+                                                "new": 0, "reread": 0, "cost": 0.0, "cost_runs": 0})
+        turns, out_t, new_in, reread = usage_parts(r)
         d["runs"] += 1
-        d["cost"] += r.get("cost_usd") or 0
-        d["unknown_cost"] += r.get("cost_usd") is None
-        d["in"] += sum(r.get(k) or 0 for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens"))
-        d["out"] += r.get("output_tokens") or 0
         d["failed"] += 0 if r.get("ok") else 1
-    out("day         runs  failed  input tok  output tok  est. cost")
+        if turns is not None:
+            d["turns"] += turns
+            d["turn_runs"] += 1
+        d["out"] += out_t or 0
+        d["new"] += new_in or 0
+        d["reread"] += reread or 0
+        if r.get("cost_usd") is not None:
+            d["cost"] += r["cost_usd"]
+            d["cost_runs"] += 1
+    out("day         runs  failed  turns  output  new input  re-read" + ("  pay-per-use equiv." if dollars else ""))
     for day in sorted(days):
         d = days[day]
-        cost = "$%.3f" % d["cost"]
-        if d["unknown_cost"]:
-            cost = (cost + " known; " if d["runs"] > d["unknown_cost"] else "") + "%d unavailable" % d["unknown_cost"]
-        out("%s  %4d  %6d  %9d  %10d  %s" % (day, d["runs"], d["failed"], d["in"], d["out"], cost))
+        line = "%s  %4d  %6d  %5s  %6s  %9s  %7s" % (
+            day, d["runs"], d["failed"], d["turns"] if d["turn_runs"] else "-",
+            tokens_text(d["out"]), tokens_text(d["new"]), tokens_text(d["reread"]))
+        if dollars:
+            line += "  " + ("$%.3f" % d["cost"] if d["cost_runs"] else "unavailable")
+        out(line)
     last7 = [days[k] for k in sorted(days)[-7:]]
     n = sum(d["runs"] for d in last7) or 1
-    known = n - sum(d["unknown_cost"] for d in last7)
-    cost = ("$%.3f per run with reported cost" % (sum(d["cost"] for d in last7) / known)
-            if known else "cost unavailable")
-    out("\nlast %d active day(s): %.1f runs/day, %s, %d input + %d output tokens per run" % (
-        len(last7), sum(d["runs"] for d in last7) / len(last7), cost,
-        sum(d["in"] for d in last7) / n, sum(d["out"] for d in last7) / n))
+    turn_runs = sum(d["turn_runs"] for d in last7)
+    per_run = ("%d turns, " % round(sum(d["turns"] for d in last7) / turn_runs) if turn_runs else "") + \
+        "%s output, %s new input, %s re-read from cache tokens" % tuple(
+            tokens_text(sum(d[k] for d in last7) / n) for k in ("out", "new", "reread"))
+    line = "\nlast %d active day(s): %.1f runs/day, %s per run" % (
+        len(last7), sum(d["runs"] for d in last7) / len(last7), per_run)
+    if dollars:
+        known = sum(d["cost_runs"] for d in last7)
+        line += "; pay-per-use equivalent " + ("$%.3f per run" % (sum(d["cost"] for d in last7) / known)
+                                               if known else "unavailable")
+    out(line)
     counts = {}
     for r in rs:
         provider = r.get("provider", "claude")  # old log entries came from Claude
         counts[provider] = counts.get(provider, 0) + 1
     out("providers: " + ", ".join("%s: %d runs" % x for x in sorted(counts.items())))
-    cap = ("$%s per run" % cfg.get("max_budget_usd_per_run") if cfg.provider.supports_dollar_cap
-           else "no dollar cap supported by %s" % cfg.provider.label)
+    if cfg.provider.supports_turn_cap and cfg.get("max_turns_per_run"):
+        cap = "%s turns per run" % cfg["max_turns_per_run"]
+    else:
+        cap = "no turn cap supported by %s" % cfg.provider.label if not cfg.provider.supports_turn_cap else "none"
+    if cfg.provider.supports_dollar_cap and cfg.get("max_budget_usd_per_run"):
+        cap += ", $%s per run" % cfg["max_budget_usd_per_run"]
     out("limits: %d runs/day, %s apart, provider %s, model %s, cap %s" % (
         cfg["max_runs_per_day"], gap_text(cfg["min_gap_hours"]), cfg.provider.name, cfg["model"] or "CLI default", cap))
-
 
 
 def check(cfg, scheduler_installed, out=print):

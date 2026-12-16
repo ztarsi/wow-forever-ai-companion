@@ -13,7 +13,7 @@ The watcher, change queue, run limits, publishing and schedulers are shared. Eac
 - Install Claude Code and sign in once on a supported paid Claude plan (Pro or Max).
 - Have a first `plans.json` from your companion; automatic updates maintain that plan.
 - Double-click **Install-Windows.cmd** or **Install-Mac.command**. These retain an existing provider choice and default to Claude on a fresh installation.
-- Claude keeps its existing Sonnet model default, `claude_cmd` setting and `max_budget_usd_per_run` flag.
+- Claude keeps its existing Sonnet model default and `claude_cmd` setting. Each run is capped at `max_turns_per_run` turns.
 
 ### Codex / ChatGPT
 
@@ -26,7 +26,7 @@ This runs **Codex CLI using its saved authentication**. It does not drive an ope
 
 Codex uses its configured CLI/account model by default. For frequent updates, try the efficient Luna model if your CLI account offers it; set `codex_model` only to a model your account can use. No paid-only model is forced, and a failed or rate-limited run stays pending rather than switching to another provider. API-key authentication is billed separately from ChatGPT plans.
 
-**Codex has no dollar-cap flag equivalent to Claude's.** The shared daily count, minimum gap and 20-minute process timeout apply, but `max_budget_usd_per_run` applies only to Claude. Codex reports token usage when supplied; dollar cost is shown as unavailable, never as free or $0.
+**Codex has no per-run cap equivalent to Claude's.** The shared daily count, minimum gap and 20-minute process timeout apply, but `max_turns_per_run` and `max_budget_usd_per_run` apply only to Claude. Codex reports token usage when supplied, but not turns.
 
 ### Gemini and other providers
 
@@ -67,6 +67,8 @@ When a limit is reached, changes wait for the next allowed time. Failed runs cou
 
 A run that leaves `plans.json` unchanged is not an update: nothing is published, the notification says "No update" with the AI's own reason, the run counts as failed in the report, and the changes stay queued. They are not sent again on their own; they go along with the next new change (or `python aic_auto.py force`).
 
+Before publishing, the watcher compares the AI's new plan with the save. If the plan still describes an older save, leaves out an active quest, or waits on a quest already handed in, it is held back: the notification starts "Not published", the AI's attempt is kept as `logs/rejected_plan.json`, your current plan stays in place, and the next run is told what to fix. Smaller doubts (an item note for something you no longer carry, a quest the save cannot confirm) are published and listed in the notification after "Check:".
+
 Settings, state and logs are stored outside the repository and game:
 
 - **Windows:** `%APPDATA%\AICompanion\auto`
@@ -80,7 +82,10 @@ Settings, state and logs are stored outside the repository and game:
 | `model` | `sonnet` | Existing Claude model setting only |
 | `codex_model` | null | Codex model override; null uses the CLI/account default |
 | `claude_cmd`, `codex_cmd` | discovered | Provider executable as an argument list |
-| `max_budget_usd_per_run` | 0.75 | Claude only; unsupported by Codex |
+| `max_turns_per_run` | 40 | Claude only: a run stops after this many turns, and a stopped run publishes nothing |
+| `max_budget_usd_per_run` | null (off) | Claude only: a dollar cap, useful only when signed in with an API key |
+| `show_cost` | null | Show the pay-per-use dollar equivalent: null shows it only when `ANTHROPIC_API_KEY` is set |
+| `reconcile_max_characters` | 2 | Most characters brought fully up to date in one run; the rest follow in later runs |
 | `enabled` | true | Pauses the watcher when false |
 | `companion_dir` | Documents/AI Companion | Private persistent folder containing `plans.json` |
 | `game_dir`, `account` | discovered | Game and account folders |
@@ -93,9 +98,9 @@ See [model quality and economical use](MODEL_QUALITY.md) for the five-model synt
 
 ## Usage report
 
-Ask your companion to run `python aic_auto.py report` using the installer's Python. It shows daily runs, failures, tokens, available cost estimates, provider counts and averages over the last seven active days. Older entries without a provider label are treated as Claude entries. Cached input is counted once.
+Ask your companion to run `python aic_auto.py report` using the installer's Python. It shows daily runs, failures, turns and tokens, provider counts and averages over the last seven active days. Older entries without a provider label are treated as Claude entries. Tokens are split into output, new input (including what is written to the cache) and input re-read from the cache, which costs the least.
 
-On a subscription, Claude's dollar figure is an estimated usage value, not an additional charge. Codex dollar figures are unavailable. API-key usage follows the provider's separate API billing. Run limits do not guarantee how many updates a free or paid account will allow.
+Usage is told in turns and tokens because most players run the updater on a subscription, where a run draws on the plan's usage allowance rather than costing money. The notification after each run says how many turns and new tokens it used and how many runs of today's allowance are gone ("run 3 of 8 today"); the log and `logs/last_result.txt` give the full breakdown. A dollar figure appears only when signed in to Claude with an API key (or with `show_cost` set to true), labelled as the pay-per-use equivalent. Codex reports no dollar figure. Run limits do not guarantee how many updates a free or paid account will allow.
 
 ## How it works
 
