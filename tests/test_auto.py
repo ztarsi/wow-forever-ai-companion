@@ -594,6 +594,99 @@ class Reconciliation(AutoTest):
             json.dump(config, f)
 
 
+class Usage(AutoTest):
+    """Issue #67: players run the updater on a subscription, so usage is told in turns and tokens,
+    with a dollar figure only as a labelled pay-per-use equivalent for API-key sign-ins."""
+
+    def setUp(self):
+        super().setUp()
+        self.key = os.environ.pop("ANTHROPIC_API_KEY", None)
+
+    def tearDown(self):
+        if self.key is not None:
+            os.environ["ANTHROPIC_API_KEY"] = self.key
+        super().tearDown()
+
+    def run_once(self):
+        self.decide()
+        self.write(level=22)
+        notes = []
+        core.decide(self.cfg(), "now", notify=lambda *a: notes.append(a), out=lambda *a: None)
+        return " ".join(n[1] for n in notes)
+
+    def log(self):
+        with open(os.path.join(self.cfg().log_dir, "gatekeeper.log"), encoding="utf-8") as f:
+            return f.read()
+
+    def set(self, **kw):
+        p = os.path.join(self.home, "config.json")
+        with open(p) as f:
+            c = json.load(f)
+        c.update(kw)
+        with open(p, "w") as f:
+            json.dump(c, f)
+
+    def test_tokens_in_plain_numbers(self):
+        self.assertEqual(core.tokens_text(512), "512")
+        self.assertEqual(core.tokens_text(8934), "8.9k")
+        self.assertEqual(core.tokens_text(96746), "97k")
+        self.assertEqual(core.tokens_text(1323633), "1.3M")
+
+    def test_the_notification_tells_turns_tokens_and_runs_left(self):
+        msg = self.run_once()
+        self.assertIn("4 turns", msg)
+        self.assertIn("8.5k new tokens", msg)              # 10 input + 8,000 written to cache + 500 output
+        self.assertIn("90k re-read from cache", msg)
+        self.assertIn("run 1 of 3 today", msg)
+        self.assertNotIn("$", msg)
+
+    def test_the_log_and_last_result_give_the_breakdown_without_dollars(self):
+        self.run_once()
+        log = self.log()
+        self.assertIn("4 turns; tokens: 500 output, 8.0k new input, 90k re-read from cache", log)
+        self.assertNotIn("$", log)
+        with open(os.path.join(self.cfg().log_dir, "last_result.txt"), encoding="utf-8") as f:
+            self.assertIn("[usage] 4 turns; tokens: 500 output", f.read())
+
+    def test_the_report_counts_turns_and_tokens_without_dollars(self):
+        self.run_once()
+        lines = []
+        core.report(self.cfg(), out=lines.append)
+        text = "\n".join(lines)
+        self.assertIn("turns", text)
+        self.assertIn("4 turns, 500 output, 8.0k new input, 90k re-read from cache tokens per run", text)
+        self.assertIn("cap 40 turns per run", text)
+        self.assertNotIn("$", text)
+
+    def test_an_api_key_adds_the_pay_per_use_equivalent(self):
+        os.environ["ANTHROPIC_API_KEY"] = "test-only"
+        self.run_once()
+        self.assertIn("pay-per-use equivalent $0.12", self.log())
+        lines = []
+        core.report(self.cfg(), out=lines.append)
+        self.assertIn("pay-per-use equivalent $0.120 per run", "\n".join(lines))
+
+    def test_the_player_can_turn_the_dollar_figure_on_or_off(self):
+        self.set(show_cost=True)
+        self.run_once()
+        self.assertIn("pay-per-use equivalent", self.log())
+        os.environ["ANTHROPIC_API_KEY"] = "test-only"
+        self.set(show_cost=False)
+        self.assertFalse(core.show_cost(self.cfg()))
+
+    def test_the_per_run_cap_is_in_turns(self):
+        self.run_once()
+        args = self.claude_args()["args"]
+        self.assertEqual(args[args.index("--max-turns") + 1], "40")
+        self.assertNotIn("--max-budget-usd", args, "no dollar cap unless the player sets one")
+
+    def test_a_dollar_cap_still_works_when_set(self):
+        self.set(max_budget_usd_per_run=2)
+        self.run_once()
+        args = self.claude_args()["args"]
+        self.assertEqual(args[args.index("--max-budget-usd") + 1], "2")
+
+
 class FindsThings(AutoTest):
     def test_account_found_from_the_newest_snapshot(self):
         other = os.path.join(self.game, "WTF", "Account", "OLDACCOUNT", "SavedVariables")
@@ -746,7 +839,6 @@ class DecidesWhenToRun(AutoTest):
         lines = []
         core.report(self.cfg(), out=lines.append)
         text = "\n".join(lines)
-        self.assertIn("$0.120", text)
         self.assertIn("1.0 runs/day", text)
 
 
@@ -891,8 +983,10 @@ class Defaults(unittest.TestCase):
         self.assertEqual(core.DEFAULTS["model"], "sonnet")
 
     def test_a_full_update_fits_the_per_run_cap(self):
-        """Issue #67: a full reconciliation costs more than a partial update did ($0.40-0.61)."""
-        self.assertEqual(core.DEFAULTS["max_budget_usd_per_run"], 1.5)
+        """Issue #67: the cap is in turns, roomy enough for a full reconciliation; no dollar cap by default."""
+        self.assertEqual(core.DEFAULTS["max_turns_per_run"], 40)
+        self.assertIsNone(core.DEFAULTS["max_budget_usd_per_run"])
+        self.assertIsNone(core.DEFAULTS["show_cost"])
         self.assertEqual(core.DEFAULTS["reconcile_max_characters"], 2)
 
     def test_gap_in_plain_words(self):

@@ -21,7 +21,9 @@ DEFAULTS = {
     "model": "sonnet",        # legacy Claude setting; Codex uses codex_model
     "codex_model": None,       # use the CLI/account default unless explicitly selected
     "codex_cmd": None,
-    "max_budget_usd_per_run": 1.5,     # a full reconciliation (issue #67) costs more than $0.75
+    "max_turns_per_run": 40,          # Claude only; a full reconciliation (issue #67) took up to 29 turns partly done
+    "max_budget_usd_per_run": None,   # Claude only; a dollar cap for API-key sign-ins, off unless set
+    "show_cost": None,                # pay-per-use dollar equivalent: None shows it only with ANTHROPIC_API_KEY
     "reconcile_max_characters": 2,   # characters one run brings up to date, so one run's cost stays bounded
     "debounce_seconds": 30,
     "durability_warn_percent": 25,
@@ -671,8 +673,10 @@ def run_ai(cfg, store, pending, save=None):
            **{k: res.get(k) for k in ("cost_usd", "turns", "input_tokens", "output_tokens",
                                       "cache_read_tokens", "cache_write_tokens", "subtype")},
            "ok": code == 0 and bool(res.get("ok")), "kinds": sorted({c["kind"] for c in pending})}
+    usage = "; ".join(x for x in (usage_text(rec), cost_text(cfg, rec)) if x)
     atomic_write(os.path.join(cfg.log_dir, "last_result.txt"),
-                 (res.get("result") or out or "") + ("\n\n[stderr]\n" + err if err else ""))
+                 (res.get("result") or out or "") + ("\n\n[stderr]\n" + err if err else "")
+                 + "\n\n[usage] " + usage + "\n")
     return rec, res.get("result") or ""
 
 
@@ -701,6 +705,68 @@ def same_plan(before, path):
         return json.loads(after) == json.loads(before)
     except ValueError:
         return False
+
+
+def tokens_text(n):
+    """A token count in plain numbers: 512, 8.9k, 97k, 1.3M."""
+    if n < 1000:
+        return "%d" % n
+    if n < 10000:
+        return "%.1fk" % (n / 1000)
+    if n < 1000000:
+        return "%dk" % round(n / 1000)
+    return "%.1fM" % (n / 1000000)
+
+
+def usage_parts(rec):
+    """Turns, output, new input (fresh and written to cache) and re-read tokens; None when not reported."""
+    def get(*keys):
+        vals = [rec.get(k) for k in keys]
+        return None if all(v is None for v in vals) else sum(v or 0 for v in vals)
+    return (rec.get("turns"), get("output_tokens"), get("input_tokens", "cache_write_tokens"),
+            get("cache_read_tokens"))
+
+
+def usage_text(rec):
+    """The full breakdown for the log, last_result.txt and the report (issue #67)."""
+    turns, out_t, new_in, reread = usage_parts(rec)
+    parts = ["%d turns" % turns] if turns is not None else []
+    if (out_t, new_in, reread) == (None, None, None):
+        parts.append("tokens not reported")
+    else:
+        parts.append("tokens: %s output, %s new input, %s re-read from cache" % tuple(
+            tokens_text(v or 0) for v in (out_t, new_in, reread)))
+    return "; ".join(parts)
+
+
+def usage_brief(rec):
+    """One clause for the notification: 4 turns and 8.5k new tokens (90k re-read from cache)."""
+    turns, out_t, new_in, reread = usage_parts(rec)
+    if (out_t, new_in) == (None, None):
+        return "%d turns" % turns if turns is not None else ""
+    text = "%s new tokens" % tokens_text((out_t or 0) + (new_in or 0))
+    if reread:
+        text += " (%s re-read from cache)" % tokens_text(reread)
+    return ("%d turns and " % turns if turns is not None else "") + text
+
+
+def show_cost(cfg):
+    """Dollar figures are a pay-per-use equivalent, meaningful only for an API-key sign-in: on a
+    subscription a run draws on the plan's allowance instead (issue #67)."""
+    if cfg.get("show_cost") is not None:
+        return bool(cfg.get("show_cost"))
+    return cfg.provider.name == "claude" and bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
+def cost_text(cfg, rec):
+    if show_cost(cfg) and rec.get("cost_usd") is not None:
+        return "pay-per-use equivalent $%.2f" % rec["cost_usd"]
+    return ""
+
+
+def runs_today(store, at=None):
+    today = (at or now()).strftime("%Y-%m-%d")
+    return len([r for r in store.runs() if r.get("started", "").startswith(today)])
 
 
 def in_brief(text, limit=240):
@@ -874,6 +940,9 @@ def decide(cfg, mode, notify=None, out=print):
             return
         files = os.listdir(cfg["companion_dir"])
         rec, said = run_ai(cfg, store, pending, save)
+        used = usage_brief(rec)
+        used = " Used %s; run %d of %d today." % (used, runs_today(store) + 1, cfg["max_runs_per_day"]) if used \
+            else " Run %d of %d today." % (runs_today(store) + 1, cfg["max_runs_per_day"])
         removed = leave_only_plan(cfg, files)
         if removed:
             rec["removed_files"] = removed
@@ -889,7 +958,7 @@ def decide(cfg, mode, notify=None, out=print):
             why = in_brief(said) or "it gave no reason."
             store.log("AI run left plans.json unchanged; nothing published, changes kept pending. The AI said: " + why)
             if notify:
-                notify("AI Companion", "No update: the AI did not change your plan. " + why)
+                notify("AI Companion", "No update: the AI did not change your plan. " + why + used)
             return
         problems, notes = [], []
         try:
@@ -907,7 +976,8 @@ def decide(cfg, mode, notify=None, out=print):
             store.save("last_check.json", problems)
             store.log("AI plan not published, changes kept pending: " + "; ".join(problems))
             if notify:
-                notify("AI Companion", "Not published: the AI's plan was incomplete. " + in_brief("; ".join(problems)))
+                notify("AI Companion", "Not published: the AI's plan was incomplete. "
+                       + in_brief("; ".join(problems)) + used)
             return
         try:
             message = publish_plan(cfg, store, before)
@@ -934,14 +1004,15 @@ def decide(cfg, mode, notify=None, out=print):
             message += " Still out of date: %s (with the next update)." % names
         build_dashboard(cfg, store)
         if notify:
-            notify("AI Companion", message)
+            notify("AI Companion", message + used)
     finally:
         if rec is not None:
             store.add_run(rec)
-            store.log("AI run %s in %ss, provider %s, est. cost %s, changes %s" % (
+            store.log("AI run %s in %ss, provider %s, %s, changes %s" % (
                 "ok" if rec["ok"] else "made no plan change" if rec.get("outcome") == "no change"
                 else "not published" if rec.get("outcome") == "refused" else "FAILED",
-                rec["seconds"], rec["provider"], rec["cost_usd"], rec["kinds"]))
+                rec["seconds"], rec["provider"],
+                ", ".join(x for x in (usage_text(rec), cost_text(cfg, rec)) if x), rec["kinds"]))
         for leftover in (cfg.running_marker, snapshot_extract(cfg)):
             try:
                 os.remove(leftover)
@@ -953,43 +1024,62 @@ def decide(cfg, mode, notify=None, out=print):
 # ------------------------------------------------------------------ reports
 
 def report(cfg, out=print):
+    """Runs, turns and tokens per day (issue #67). Dollars only as a pay-per-use equivalent."""
     rs = Store(cfg).runs()
     if not rs:
         return out("no AI runs yet")
+    dollars = show_cost(cfg)
     days = {}
     for r in rs:
-        d = days.setdefault(r["started"][:10], {"runs": 0, "cost": 0.0, "in": 0, "out": 0, "failed": 0, "unknown_cost": 0})
+        d = days.setdefault(r["started"][:10], {"runs": 0, "failed": 0, "turns": 0, "turn_runs": 0, "out": 0,
+                                                "new": 0, "reread": 0, "cost": 0.0, "cost_runs": 0})
+        turns, out_t, new_in, reread = usage_parts(r)
         d["runs"] += 1
-        d["cost"] += r.get("cost_usd") or 0
-        d["unknown_cost"] += r.get("cost_usd") is None
-        d["in"] += sum(r.get(k) or 0 for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens"))
-        d["out"] += r.get("output_tokens") or 0
         d["failed"] += 0 if r.get("ok") else 1
-    out("day         runs  failed  input tok  output tok  est. cost")
+        if turns is not None:
+            d["turns"] += turns
+            d["turn_runs"] += 1
+        d["out"] += out_t or 0
+        d["new"] += new_in or 0
+        d["reread"] += reread or 0
+        if r.get("cost_usd") is not None:
+            d["cost"] += r["cost_usd"]
+            d["cost_runs"] += 1
+    out("day         runs  failed  turns  output  new input  re-read" + ("  pay-per-use equiv." if dollars else ""))
     for day in sorted(days):
         d = days[day]
-        cost = "$%.3f" % d["cost"]
-        if d["unknown_cost"]:
-            cost = (cost + " known; " if d["runs"] > d["unknown_cost"] else "") + "%d unavailable" % d["unknown_cost"]
-        out("%s  %4d  %6d  %9d  %10d  %s" % (day, d["runs"], d["failed"], d["in"], d["out"], cost))
+        line = "%s  %4d  %6d  %5s  %6s  %9s  %7s" % (
+            day, d["runs"], d["failed"], d["turns"] if d["turn_runs"] else "-",
+            tokens_text(d["out"]), tokens_text(d["new"]), tokens_text(d["reread"]))
+        if dollars:
+            line += "  " + ("$%.3f" % d["cost"] if d["cost_runs"] else "unavailable")
+        out(line)
     last7 = [days[k] for k in sorted(days)[-7:]]
     n = sum(d["runs"] for d in last7) or 1
-    known = n - sum(d["unknown_cost"] for d in last7)
-    cost = ("$%.3f per run with reported cost" % (sum(d["cost"] for d in last7) / known)
-            if known else "cost unavailable")
-    out("\nlast %d active day(s): %.1f runs/day, %s, %d input + %d output tokens per run" % (
-        len(last7), sum(d["runs"] for d in last7) / len(last7), cost,
-        sum(d["in"] for d in last7) / n, sum(d["out"] for d in last7) / n))
+    turn_runs = sum(d["turn_runs"] for d in last7)
+    per_run = ("%d turns, " % round(sum(d["turns"] for d in last7) / turn_runs) if turn_runs else "") + \
+        "%s output, %s new input, %s re-read from cache tokens" % tuple(
+            tokens_text(sum(d[k] for d in last7) / n) for k in ("out", "new", "reread"))
+    line = "\nlast %d active day(s): %.1f runs/day, %s per run" % (
+        len(last7), sum(d["runs"] for d in last7) / len(last7), per_run)
+    if dollars:
+        known = sum(d["cost_runs"] for d in last7)
+        line += "; pay-per-use equivalent " + ("$%.3f per run" % (sum(d["cost"] for d in last7) / known)
+                                               if known else "unavailable")
+    out(line)
     counts = {}
     for r in rs:
         provider = r.get("provider", "claude")  # old log entries came from Claude
         counts[provider] = counts.get(provider, 0) + 1
     out("providers: " + ", ".join("%s: %d runs" % x for x in sorted(counts.items())))
-    cap = ("$%s per run" % cfg.get("max_budget_usd_per_run") if cfg.provider.supports_dollar_cap
-           else "no dollar cap supported by %s" % cfg.provider.label)
+    if cfg.provider.supports_turn_cap and cfg.get("max_turns_per_run"):
+        cap = "%s turns per run" % cfg["max_turns_per_run"]
+    else:
+        cap = "no turn cap supported by %s" % cfg.provider.label if not cfg.provider.supports_turn_cap else "none"
+    if cfg.provider.supports_dollar_cap and cfg.get("max_budget_usd_per_run"):
+        cap += ", $%s per run" % cfg["max_budget_usd_per_run"]
     out("limits: %d runs/day, %s apart, provider %s, model %s, cap %s" % (
         cfg["max_runs_per_day"], gap_text(cfg["min_gap_hours"]), cfg.provider.name, cfg["model"] or "CLI default", cap))
-
 
 
 def check(cfg, scheduler_installed, out=print):

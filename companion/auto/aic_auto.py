@@ -5,7 +5,7 @@
   python aic_auto.py install     start watching the game's saves (survives restarts)
   python aic_auto.py uninstall   stop watching; keeps settings and logs
   python aic_auto.py status      watcher on or off, pending changes, today's runs
-  python aic_auto.py report      AI runs, tokens and estimated cost per day; 7-day average
+  python aic_auto.py report      AI runs, turns and tokens per day; 7-day average
   python aic_auto.py dry         what would happen now; changes nothing, runs nothing
   python aic_auto.py now         decide now, within the daily limits
   python aic_auto.py force       run the AI now if changes are pending, ignoring the limits

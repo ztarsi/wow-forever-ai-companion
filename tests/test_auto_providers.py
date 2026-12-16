@@ -234,11 +234,10 @@ class CodexAutomation(AutoTest):
         lines = []
         core.report(self.cfg(), out=lines.append)
         report = "\n".join(lines)
-        self.assertIn("cost unavailable", report)
-        self.assertNotIn("$0.000", report)
-        self.assertIn("100 input + 15 output", report)
+        self.assertNotIn("$", report, "Codex reports no cost; nothing in dollars")
+        self.assertIn("15 output, 20 new input, 80 re-read from cache tokens per run", report)
         self.assertIn("providers: codex: 1 runs", report)
-        self.assertIn("no dollar cap supported", report)
+        self.assertIn("no turn cap supported by Codex CLI", report)
 
     def test_timeout_retains_changes_and_removes_marker(self):
         self.decide()
