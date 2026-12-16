@@ -314,6 +314,55 @@ class UnattendedRun(AutoTest):
         self.assertNotIn("lupa", prompt)
         self.assertIn("Do not run programs", prompt)
 
+    def prompt(self):
+        args = self.claude_args()["args"]
+        return args[args.index("-p") + 1]
+
+    def inline(self):
+        """The part of the save the watcher put in the prompt, as data."""
+        text = self.prompt()
+        start = text.index("```json\n") + len("```json\n")
+        return json.loads(text[start:text.index("\n```", start)])
+
+    def test_what_the_changes_need_is_in_the_prompt(self):
+        """The owner's choice on #65: the changed parts go into the prompt itself, so the AI
+        need not search for them (that search cost 9 turns and $0.47 on the first Windows run)."""
+        self.trigger()
+        char = self.inline()["Testchar@Testrealm"]
+        self.assertEqual(char["snapshot"]["character"]["level"], 22)
+        self.assertEqual(char["snapshot"]["quests"][0]["title"], "Boar Trouble")
+        self.assertEqual(char["snapshot"]["location"]["zone"], "Testvale")
+        self.assertNotIn("bags", char["snapshot"], "a level-up does not need the bags")
+        self.assertNotIn("bank", char)
+
+    def test_each_kind_of_change_brings_its_own_part(self):
+        self.decide()
+        self.write(bank="2026-11-02 10:00:00", free=2, questions=("What should I craft?",))
+        self.decide()
+        data = self.inline()
+        char = data["Testchar@Testrealm"]
+        self.assertIn("bank", char)
+        self.assertEqual(char["snapshot"]["bags"][0]["free"], 2)
+        self.assertEqual(data["questions"][0]["text"], "What should I craft?")
+
+    def test_a_very_large_part_stays_in_the_file(self):
+        original = core.PROMPT_SAVE_LIMIT
+        core.PROMPT_SAVE_LIMIT = 50
+        try:
+            self.trigger()
+        finally:
+            core.PROMPT_SAVE_LIMIT = original
+        self.assertNotIn("```json", self.prompt())
+        self.assertIn("too large to include here", self.prompt())
+        self.assertIsNotNone(self.saw())
+
+    def test_dry_run_shows_the_same_prompt(self):
+        self.decide()
+        self.write(level=22)
+        out = self.decide("dry")
+        self.assertIn("```json", out)
+        self.assertIn('"level":22', out)
+
     def test_a_run_that_changes_nothing_is_not_an_update(self):
         with open(self.cfg().plans, "rb") as f:
             before = f.read()

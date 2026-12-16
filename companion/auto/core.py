@@ -237,16 +237,87 @@ def snapshot_extract(cfg):
     return os.path.join(cfg["companion_dir"], SNAPSHOT_EXTRACT)
 
 
-def write_extract(cfg, pending):
-    """Write the characters the pending changes concern (all, for changes from older versions)."""
+# The parts of a character's save each kind of change needs, put in the prompt itself so the AI
+# need not search for them (the owner's choice on #65). "snapshot.x" is a snapshot section,
+# anything else a part of the character's store. Every excerpt also has the character and place.
+NEEDS = {
+    "level_up": ["snapshot.quests", "snapshot.talents", "snapshot.gear", "goals"],
+    "level_bracket": ["snapshot.quests", "snapshot.talents", "snapshot.gear", "goals"],
+    "new_zone": ["snapshot.quests", "snapshot.questWatches"],
+    "quest_added": ["snapshot.quests", "snapshot.questWatches"],
+    "quest_gone": ["snapshot.quests", "snapshot.questWatches"],
+    "quest_ready": ["snapshot.quests", "snapshot.questWatches"],
+    "talents": ["snapshot.talents", "goals"],
+    "goals": ["snapshot.talents", "goals"],
+    "bags_full": ["snapshot.bags"],
+    "repair": ["snapshot.equipment", "snapshot.gear"],
+    "broken": ["snapshot.equipment", "snapshot.gear"],
+    "gear": ["snapshot.equipment", "snapshot.gear"],
+    "gear_empty": ["snapshot.equipment", "snapshot.gear"],
+    "profession": ["snapshot.skills", "recipes", "trainers"],
+    "recipes": ["recipes"],
+    "bank": ["bank"],
+    "trainers": ["trainers"],
+    "merchants": ["merchants"],
+}
+ALWAYS = ["snapshot.takenAtText", "snapshot.character", "snapshot.location"]
+# Above this many characters the excerpt stays in the file only, to keep one run's cost bounded.
+PROMPT_SAVE_LIMIT = 40000
+
+
+def brief_items(v):
+    """Bags without each item's link and tooltip lines; the file keeps them."""
+    if isinstance(v, list):
+        return [brief_items(x) for x in v]
+    if isinstance(v, dict):
+        return {k: brief_items(x) for k, x in v.items() if k not in ("tooltip", "link")}
+    return v
+
+
+def read_save_for(cfg, pending):
+    """The characters the pending changes concern (all, for changes from older versions), as
+    plain JSON data, and the excerpt of them those changes need."""
     db = load_db(cfg.saved_variables)
     chars = {k: v for k, v in (db.get("characters") or {}).items() if isinstance(v, dict)}
     keys = {c.get("character") for c in pending}
     if None not in keys:
         chars = {k: v for k, v in chars.items() if k in keys}
-    questions = [q for q in lst(db.get("questions")) if isinstance(q, dict) and q.get("character") in chars]
-    atomic_write(snapshot_extract(cfg), json.dumps({"characters": plain(chars), "questions": plain(questions)},
-                                                   indent=1, ensure_ascii=False, default=str) + "\n")
+    chars = plain(chars)
+    questions = plain([q for q in lst(db.get("questions")) if isinstance(q, dict) and q.get("character") in chars])
+    full = {"characters": chars, "questions": questions}
+    excerpt = {}
+    for key, store in chars.items():
+        kinds = {c["kind"] for c in pending if c.get("character") in (key, None)}
+        if not kinds:
+            continue
+        part = {}
+        for need in ALWAYS + sorted({n for k in kinds for n in NEEDS.get(k, [])}):
+            where, _, name = need.rpartition(".")
+            source = store.get("snapshot") if where else store
+            if isinstance(source, dict) and source.get(name) is not None:
+                value = source[name]
+                if name in ("bags", "bank"):
+                    value = brief_items(value)
+                (part.setdefault("snapshot", {}) if where else part)[name] = value
+        excerpt[key] = part
+    if any(c["kind"] == "question" for c in pending) and questions:
+        excerpt["questions"] = questions
+    return full, excerpt
+
+
+def write_extract(cfg, pending):
+    """Write the whole of the characters concerned beside the plan; return the excerpt."""
+    full, excerpt = read_save_for(cfg, pending)
+    atomic_write(snapshot_extract(cfg), json.dumps(full, indent=1, ensure_ascii=False, default=str) + "\n")
+    return excerpt
+
+
+def excerpt_text(excerpt):
+    """The excerpt for the prompt, or None when it is too large to include."""
+    if not excerpt:
+        return None
+    text = json.dumps(excerpt, ensure_ascii=False, default=str, separators=(",", ":"))
+    return text if len(text) <= PROMPT_SAVE_LIMIT else None
 
 
 def lst(x):
@@ -410,21 +481,29 @@ rule_path = providers.rule_path
 shell_path = providers.shell_path
 
 
-def prompt_for(cfg, pending):
+def prompt_for(cfg, pending, excerpt=None):
     kinds = {c["kind"] for c in pending}
     web = sorted(kinds & set(cfg["web_research_on"]))
     research = ("You may use web search, only for what these changes need: %s. Label every source as Forever "
                 "or not, as the guide says." % ", ".join(web)) if web else \
         "Do not use web search. Work from plans.json and the snapshot."
+    inline = excerpt_text(excerpt)
+    if inline:
+        save_part = ("   The parts these changes need, by character (items' links and tooltip lines left out):\n"
+                     "```json\n%s\n```\n" % inline)
+    elif excerpt:
+        save_part = "   The parts these changes need are too large to include here.\n"
+    else:
+        save_part = ""
     text = """You are the player's WoW Forever AI companion, running automatically after the game saved. Follow the guide at {guide} (read only the sections you need).
 
 What changed since the last automatic update (found by a script):
 {changes}
 
 Do this:
-1. Read {plans}. The watcher has already read the game's save: it is in {extract} as indented JSON, one
-   entry per character (snapshot, bank, recipes, trainers, merchants, goals). Search it for the parts these
-   changes need and read only those, not the whole file. Do not run programs or write scripts.
+1. Read {plans}. The watcher has already read the game's save for you. Do not run programs or write scripts.
+{save_part}   Anything else from the save is in {extract} as indented JSON, one entry per character
+   (snapshot, bank, recipes, trainers, merchants, goals): search it for what you need; do not read it whole.
 2. Update only the affected parts of plans.json (next steps, quests, gear, professions, items, answers to questions). Leave the rest as it is.
 3. Read plans.json back and check it. Keep every other character and existing step ID.
 4. Stop after updating plans.json. The Python watcher will validate it, generate the data add-on,
@@ -439,12 +518,13 @@ plans.json: the watcher deletes anything else this run leaves in the folder. The
 
 Finish with two to four plain sentences describing the plan changes. Do not claim the game has been updated yet.""".format(
         guide=shell_path(os.path.join(TOOLS, "SKILL.md")), changes="\n".join("- " + c["text"] for c in pending),
-        plans=shell_path(cfg.plans), extract=shell_path(snapshot_extract(cfg)), research=research)
+        plans=shell_path(cfg.plans), extract=shell_path(snapshot_extract(cfg)), research=research,
+        save_part=save_part)
     return text, bool(web)
 
 
-def run_ai(cfg, store, pending):
-    prompt, web = prompt_for(cfg, pending)
+def run_ai(cfg, store, pending, excerpt=None):
+    prompt, web = prompt_for(cfg, pending, excerpt)
     cmd, stdin = cfg.provider.command(cfg, prompt, web)
     started = now()
     atomic_write(cfg.running_marker, "%d %s\n" % (os.getpid(), stamp(started)))
@@ -638,7 +718,11 @@ def decide(cfg, mode, notify=None, out=print):
     block = None if mode == "force" else budget_block(cfg, store)
     if dry:
         out("pending %d; budget: %s" % (len(pending), block or "a run is allowed now"))
-        out("\n--- prompt that would be sent ---\n" + prompt_for(cfg, pending)[0])
+        try:
+            excerpt = read_save_for(cfg, pending)[1]
+        except Exception:
+            excerpt = None
+        out("\n--- prompt that would be sent ---\n" + prompt_for(cfg, pending, excerpt)[0])
         return
     if block:
         return store.log("AI run deferred: %s" % block)
@@ -658,12 +742,12 @@ def decide(cfg, mode, notify=None, out=print):
             store.log("AI run skipped: existing plans.json is invalid: %s" % e)
             return
         try:
-            write_extract(cfg, pending)
+            excerpt = write_extract(cfg, pending)
         except Exception as e:                          # an unreadable save: no run to pay for
             store.log("AI run skipped: could not read the snapshot: %s" % e)
             return
         files = os.listdir(cfg["companion_dir"])
-        rec, said = run_ai(cfg, store, pending)
+        rec, said = run_ai(cfg, store, pending, excerpt)
         removed = leave_only_plan(cfg, files)
         if removed:
             rec["removed_files"] = removed
