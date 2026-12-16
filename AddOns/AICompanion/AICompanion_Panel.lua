@@ -137,6 +137,69 @@ function Panel.check(rule, f)
     return nil
 end
 
+-------------------------------------------------------------------------------
+-- Partly checked plans (issue #67). After a quick automatic update the plan's "checked" mark says
+-- which areas the update covered; steps in the other areas are from the last full update.
+-------------------------------------------------------------------------------
+
+local GREY, YELLOW, ORANGE, RED = { 0.66, 0.66, 0.66 }, { 1, 0.82, 0 }, { 1, 0.6, 0.2 }, { 1, 0.36, 0.36 }
+
+Panel.AREAS = { "quests", "gear", "bags", "professions", "talents", "goals" }
+local RULE_AREA = { equipped = "gear", notEquipped = "gear", slotFilled = "gear", repaired = "gear",
+                    questDone = "quests", level = "quests", skill = "professions", skillCapAbove = "professions",
+                    talentsSpent = "talents", notInBags = "bags", freeSlots = "bags" }
+
+-- The area a step belongs to: its own "area", else the kind of its done rule (the first one of "all").
+function Panel.stepArea(step)
+    if type(step) ~= "table" then return nil end
+    if type(step.area) == "string" then return step.area end
+    local rule = step.done
+    while type(rule) == "table" and type(rule.all) == "table" do rule = rule.all[1] end
+    if type(rule) ~= "table" then return nil end
+    if type(rule.captured) == "string" and rule.captured:find("^recipes:") then return "professions" end
+    for kind, area in pairs(RULE_AREA) do
+        if rule[kind] ~= nil then return area end
+    end
+    return nil
+end
+
+local MONTHS = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+
+-- "2026-12-15" (or "2026-12-15 14:33") as "Dec 15".
+function Panel.shortDate(iso)
+    local _, mo, d = tostring(iso or ""):match("^(%d+)%-(%d+)%-(%d+)")
+    if not mo then return nil end
+    return (MONTHS[tonumber(mo)] or mo) .. " " .. tonumber(d)
+end
+
+local function andList(t)
+    if #t <= 1 then return t[1] or "" end
+    return table.concat(t, ", ", 1, #t - 1) .. " and " .. t[#t]
+end
+
+-- The plan's mark as { banner, uncovered = { area = true }, since }, or nil for a fully checked plan.
+function Panel.partly(checked, today)
+    if type(checked) ~= "table" or checked.depth ~= "quick" then return nil end
+    local covered, inMark = {}, {}
+    for _, a in ipairs(list(checked.covered)) do inMark[a] = true end
+    local rest, uncovered = {}, {}
+    for _, a in ipairs(Panel.AREAS) do
+        if inMark[a] then covered[#covered + 1] = a else rest[#rest + 1] = a uncovered[a] = true end
+    end
+    local at = type(checked.at) == "string" and checked.at or ""
+    local day, hm = at:match("^(%d+%-%d+%-%d+) (%d+:%d+)")
+    local when = (day and day == today and hm) and ("at " .. hm) or (Panel.shortDate(at) and ("on " .. Panel.shortDate(at))) or nil
+    local since = Panel.shortDate(checked.fullAt)
+    local text = "Partly checked. The quick update" .. (when and (" " .. when) or "")
+        .. (#covered > 0 and (" covered your " .. andList(covered) .. ".") or " answered your question only.")
+    if #rest > 0 then
+        local names = andList(rest)
+        text = text .. " " .. names:sub(1, 1):upper() .. names:sub(2) .. (#rest == 1 and " is" or " are")
+            .. (since and (" from the full update on " .. since .. ".") or " from an earlier full update.")
+    end
+    return { banner = text, uncovered = uncovered, since = since }
+end
+
 -- One step as a panel line: its tick state and where it comes from.
 -- A step's place (issue #44): "Innkeeper Farley \226\128\148 Elwynn Forest 42.1, 65.9", or nil.
 function Panel.place(w)
@@ -199,7 +262,7 @@ function Panel.waypoint(w)
     return true
 end
 
-local function stepLine(step, f, ticks, sources)
+local function stepLine(step, f, ticks, sources, partly)
     local line = { kind = "step", id = step.id, title = step.title or "", detail = step.detail,
                    caution = Panel.CAUTION[step.tag] }
     line.where = Panel.place(step.where)
@@ -215,6 +278,12 @@ local function stepLine(step, f, ticks, sources)
         line.auto, line.done = true, auto
     else
         line.auto, line.done = false, (step.id ~= nil and ticks[step.id] == true)
+    end
+    local area = partly and not line.done and Panel.stepArea(step) or nil
+    if area and partly.uncovered[area] then
+        -- the quick update did not look at this step's area: it may be out of date
+        line.color = GREY
+        line.stale = " (" .. area .. (partly.since and (" not checked since " .. partly.since) or " not checked in the quick update") .. ")"
     end
     return line
 end
@@ -269,7 +338,6 @@ local QUALITY_COLOR = {
     [0] = { 0.62, 0.62, 0.62 }, [1] = { 1, 1, 1 }, [2] = { 0.12, 1, 0 }, [3] = { 0, 0.44, 0.87 },
     [4] = { 0.64, 0.21, 0.93 }, [5] = { 1, 0.5, 0 },
 }
-local GREY, YELLOW, ORANGE, RED = { 0.66, 0.66, 0.66 }, { 1, 0.82, 0 }, { 1, 0.6, 0.2 }, { 1, 0.36, 0.36 }
 local UPGRADE_FROM = {
     bags = "In your bags", bank = "In your bank", quest = "Quest reward", vendor = "Vendor", crafted = "Crafted",
     dungeon = "Dungeon drop", world = "World drop", auction = "Auction House",
@@ -356,6 +424,8 @@ function Panel.model(plans, firstName, store, ticks, adviceFor, ruleFor)
         and store.snapshot.location or nil
     local here = loc and type(loc.zone) == "string" and loc.zone ~= "" and loc.zone or nil
     if madeIn and here and madeIn:lower() ~= here:lower() then m.madeIn, m.here = madeIn, here end
+    local partly = m.hasPlan and Panel.partly(plan.checked, type(date) == "function" and date("%Y-%m-%d") or nil) or nil
+    m.partly = partly ~= nil
     local function section(key) local t = {} m.sections[key] = t return t end
     if m.hasPlan then
         local t = section("next")
@@ -364,7 +434,7 @@ function Panel.model(plans, firstName, store, ticks, adviceFor, ruleFor)
         local open, put, done = {}, {}, {}
         for i, step in ipairs(list(plan.next)) do
             if type(step) == "table" then
-                local line = stepLine(step, f, ticks, sources)
+                local line = stepLine(step, f, ticks, sources, partly)
                 line.number = i
                 line.deferrable = line.id ~= nil and not line.done
                 if line.done then done[#done + 1] = line
@@ -379,6 +449,7 @@ function Panel.model(plans, firstName, store, ticks, adviceFor, ruleFor)
         else
             m.headlineIsPlan = own ~= nil
         end
+        if partly then t[#t + 1] = { kind = "text", title = partly.banner, color = ORANGE } end
         if m.madeIn then
             t[#t + 1] = { kind = "text", title = ("You are in %s now; this plan was made in %s. Type /aic save for a plan from here.")
                 :format(m.here, m.madeIn) }
@@ -401,7 +472,7 @@ function Panel.model(plans, firstName, store, ticks, adviceFor, ruleFor)
             if type(group) == "table" then
                 t[#t + 1] = { kind = "heading", title = group.title or "", detail = group.note }
                 for _, step in ipairs(list(group.steps)) do
-                    if type(step) == "table" then t[#t + 1] = stepLine(step, f, ticks, sources) end
+                    if type(step) == "table" then t[#t + 1] = stepLine(step, f, ticks, sources, partly) end
                 end
             end
         end
@@ -591,14 +662,15 @@ function Panel.rows(m, key, open)
         if l.kind == "heading" then
             add({ key = rkey, text = l.title, style = "heading", sub = l.detail })
         elseif l.kind == "divider" or l.kind == "progress" or l.kind == "text" then
-            add({ key = rkey, text = l.title, style = l.kind })
+            add({ key = rkey, text = l.title, style = l.kind, color = l.color })
         else
             local more = {}
             if l.detail and l.detail ~= "" then more[#more + 1] = l.detail end
             if l.where then more[#more + 1] = l.where end
             if l.caution then more[#more + 1] = l.caution end
             if l.source then more[#more + 1] = l.source end
-            add({ key = rkey, text = (l.number and (l.number .. ". ") or "") .. l.title, style = "step",
+            add({ key = rkey, text = (l.number and (l.number .. ". ") or "") .. l.title .. (l.stale or ""), style = "step",
+                  color = l.color,
                   sub = (open == rkey and #more > 0) and table.concat(more, "\n") or nil,
                   expandable = #more > 0 or l.deferrable == true,
                   defer = (open == rkey and l.deferrable) and { id = l.id, title = l.title, later = l.later == true } or nil,
@@ -611,8 +683,9 @@ function Panel.rows(m, key, open)
     return rows
 end
 
--- "Snapshot today 17:44 · Plan Nov 14" (or the snapshot's date when it is not today).
-function Panel.footer(takenAtText, asOf, today)
+-- "Snapshot today 17:44 · Plan Nov 14" (or the snapshot's date when it is not today), and
+-- ", partly checked" after a quick automatic update (issue #67).
+function Panel.footer(takenAtText, asOf, today, partly)
     local parts = {}
     if type(takenAtText) == "string" then
         local day, hm = takenAtText:match("^(%d+%-%d+%-%d+) (%d+:%d+)")
@@ -625,7 +698,7 @@ function Panel.footer(takenAtText, asOf, today)
         parts[#parts + 1] = "No snapshot yet"
     end
     if type(asOf) == "string" and asOf ~= "" then parts[#parts + 1] = "Plan " .. asOf end
-    return table.concat(parts, DOT)
+    return table.concat(parts, DOT) .. (partly and ", partly checked" or "")
 end
 
 -- Used only when the client cannot say whether a line was cut off (no FontString:IsTruncated).
@@ -880,10 +953,17 @@ render = function()
     -- the plan's own headline is labelled as the player's plan, so it does not read as a stray line
     local label = m.madeIn and ("|cffffd100Your plan (made in " .. m.madeIn .. "):|r ") or "|cffffd100Your plan:|r "
     frame.headline:SetText((m.headlineIsPlan and label or "") .. (m.headline or ""))
-    frame.footer:SetText(Panel.footer(m.takenAt, m.asOf, date("%Y-%m-%d")))
+    frame.footer:SetText(Panel.footer(m.takenAt, m.asOf, date("%Y-%m-%d"), m.partly))
     if frame.reloadButton then
         local active = core().reminderActive
         if active and active() then frame.reloadButton:Show() else frame.reloadButton:Hide() end
+        -- the footer line runs up to the leftmost button that is showing
+        if frame.footerY and frame.settingsButton then
+            local edge = frame.reloadButton:IsShown() and frame.reloadButton or frame.settingsButton
+            frame.footer:ClearAllPoints()
+            frame.footer:SetPoint("BOTTOMLEFT", frame.footerParent, "BOTTOMLEFT", MARGIN, frame.footerY)
+            frame.footer:SetPoint("RIGHT", edge, "LEFT", -8, 0)
+        end
     end
     for i, s in ipairs(Panel.SECTIONS) do
         if s.key == current then frame.selectedTabIndex = i end
@@ -1115,11 +1195,21 @@ local function build()
         if show then local ok, err = pcall(show) if not ok then say("could not open the goals window: " .. tostring(err)) end end
     end)
     f.goalsButton = gb
+    -- the add-on's settings: how much each automatic update checks (issue #67)
+    local sb = CreateFrame("Button", nil, inner, "UIPanelButtonTemplate")
+    sb:SetSize(80, 20)
+    sb:SetPoint("RIGHT", gb, "LEFT", -6, 0)
+    sb:SetText("Settings")
+    sb:SetScript("OnClick", function()
+        local show = core().showSettings
+        if show then local ok, err = pcall(show) if not ok then say("could not open the settings window: " .. tostring(err)) end end
+    end)
+    f.settingsButton = sb
     -- after /aic save: reload to load advice an automatic update may have written. The reload
     -- runs straight from this click (the player's own action), never from a timer.
     local rb = CreateFrame("Button", nil, inner, "UIPanelButtonTemplate")
     rb:SetSize(130, 20)
-    rb:SetPoint("RIGHT", gb, "LEFT", -6, 0)
+    rb:SetPoint("RIGHT", sb, "LEFT", -6, 0)
     rb:SetText("Load new advice")
     rb:SetScript("OnClick", function()
         local load = core().loadNewAdvice
@@ -1129,7 +1219,8 @@ local function build()
     f.reloadButton = rb
     f.footer = inner:CreateFontString(nil, "OVERLAY", FONT_TEXT)
     f.footer:SetPoint("BOTTOMLEFT", inner, "BOTTOMLEFT", MARGIN, bottom - 22)
-    f.footer:SetPoint("RIGHT", rb, "LEFT", -8, 0)
+    f.footer:SetPoint("RIGHT", sb, "LEFT", -8, 0)
+    f.footerParent, f.footerY = inner, bottom - 22
     f.footer:SetJustifyH("LEFT")
     f.footer:SetWordWrap(false)
     f.footer:SetTextColor(0.7, 0.7, 0.7)

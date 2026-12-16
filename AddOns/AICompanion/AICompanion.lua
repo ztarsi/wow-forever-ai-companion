@@ -5,7 +5,7 @@
 
 local ADDON_NAME, ns = ...
 ns = type(ns) == "table" and ns or {}
-local VERSION = "0.20.0"
+local VERSION = "0.21.0"
 local PREFIX = "|cff66ccffAI Companion|r: "
 
 local DB            -- AICompanionDB once loaded
@@ -2282,6 +2282,114 @@ local function showGoals()
     f:Show()
 end
 
+-------------------------------------------------------------------------------
+-- Settings (issue #67): how much each automatic update checks. The add-on only stores the choice
+-- (DB.updateDepth, "full" or "quick"); the companion reads it from the saved data at the next save.
+-------------------------------------------------------------------------------
+
+local function automaticUpdates()
+    return type(AICompanionMeta) == "table" and AICompanionMeta.automatic == true
+end
+
+local function updateDepth()
+    return DB and DB.updateDepth == "quick" and "quick" or "full"
+end
+
+local SETTINGS_NOTE = "Either way, steps for quests you no longer have and notes for items you no longer carry "
+    .. "are removed without the AI."
+local SETTINGS_WHEN = "Takes effect from your next save: /aic save or logging out. Also: /aic updates full or quick."
+local SETTINGS_OFF = "Automatic updates are off. Your companion updates your plan when you ask it, so there is "
+    .. "nothing to choose here. The companion's installer switches automatic updates on."
+
+local settingsFrame
+
+local function refreshSettings()
+    local f = settingsFrame
+    if not f then return end
+    local depth = updateDepth()
+    f.fullButton:SetChecked(depth == "full")
+    f.quickButton:SetChecked(depth == "quick")
+end
+
+local function showSettings()
+    if not DB then return end
+    if not settingsFrame then
+        local f = CreateFrame("Frame", "AICompanionSettingsFrame", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+        f:SetSize(460, 290)
+        f:SetPoint("CENTER")
+        f:SetFrameStrata("FULLSCREEN_DIALOG")   -- above the panel, which it opens from
+        if f.SetBackdrop then
+            f:SetBackdrop({
+                bgFile = "Interface\\ChatFrame\\ChatFrameBackground",
+                edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+                edgeSize = 14, insets = { left = 3, right = 3, top = 3, bottom = 3 },
+            })
+            f:SetBackdropColor(0, 0, 0, 0.92)
+        end
+        f:EnableMouse(true)
+        f:SetMovable(true)
+        f:RegisterForDrag("LeftButton")
+        f:SetScript("OnDragStart", f.StartMoving)
+        f:SetScript("OnDragStop", f.StopMovingOrSizing)
+        f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        f.title:SetPoint("TOPLEFT", 12, -10)
+        f.title:SetText("AI Companion settings")
+        local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+        close:SetPoint("TOPRIGHT", 0, 0)
+        local function text(font, x, y, value)
+            local l = f:CreateFontString(nil, "OVERLAY", font)
+            l:SetPoint("TOPLEFT", x, y)
+            l:SetPoint("RIGHT", f, "RIGHT", -14, 0)
+            l:SetJustifyH("LEFT")
+            l:SetWordWrap(true)
+            l:SetText(value)
+            return l
+        end
+        f.heading = text("GameFontNormal", 14, -38, "Automatic updates")
+        f.choiceText = {}
+        local function choice(value, label, about, y)
+            local b = CreateFrame("CheckButton", nil, f, "UICheckButtonTemplate")
+            b:SetSize(24, 24)
+            b:SetPoint("TOPLEFT", 12, y + 4)
+            b:SetScript("OnClick", function()
+                DB.updateDepth = value
+                refreshSettings()
+                say(value == "quick" and "automatic updates will do a quick update from your next save."
+                    or "automatic updates will do a full update from your next save.")
+            end)
+            f.choiceText[#f.choiceText + 1] = text("GameFontHighlight", 40, y, label)
+            f.choiceText[#f.choiceText + 1] = text("GameFontDisableSmall", 40, y - 18, about)
+            return b
+        end
+        f.fullButton = choice("full", "Full update", "Checks the whole plan against your newest save every time. "
+            .. "Uses more of your AI allowance per update.", -62)
+        f.quickButton = choice("quick", "Quick update", "Rewrites only what changed. Uses less. The rest of the "
+            .. "plan is marked partly checked until the next full update.", -116)
+        f.note = text("GameFontHighlightSmall", 14, -172, SETTINGS_NOTE)
+        f.when = text("GameFontDisableSmall", 14, -210, SETTINGS_WHEN)
+        local done = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+        done:SetSize(90, 22)
+        done:SetText("Close")
+        done:SetPoint("BOTTOMRIGHT", -12, 12)
+        done:SetScript("OnClick", function() f:Hide() end)
+        f.closeButton = done
+        if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, "AICompanionSettingsFrame") end
+        settingsFrame = f
+    end
+    local f, on = settingsFrame, automaticUpdates()
+    -- the choice only matters with automatic updates; without them the window says so
+    f.fullButton:SetShown(on)
+    f.quickButton:SetShown(on)
+    for _, l in ipairs(f.choiceText) do l:SetShown(on) end
+    f.when:SetShown(on)
+    f.note:ClearAllPoints()
+    f.note:SetPoint("TOPLEFT", 14, on and -172 or -62)
+    f.note:SetPoint("RIGHT", f, "RIGHT", -14, 0)
+    f.note:SetText(on and SETTINGS_NOTE or SETTINGS_OFF)
+    refreshSettings()
+    f:Show()
+end
+
 local function countErrors(snap)
     local n = 0
     for _ in pairs(snap.errors or {}) do n = n + 1 end
@@ -2356,6 +2464,21 @@ local function handleSlash(msg)
             say(("reminders to load new advice are %s. Change with /aic reminder on or /aic reminder off."):format(
                 DB.reloadReminder or (auto and "on (you use automatic updates)" or "off (you don't use automatic updates)")))
         end
+    elseif cmd == "updates" then
+        local want = rest:lower()
+        if want == "full" or want == "quick" then
+            DB.updateDepth = want
+            refreshSettings()
+            say(("automatic updates will do a %s update from your next save (/aic save or logging out)."):format(want))
+        elseif not automaticUpdates() then
+            say(("Automatic updates are off; when they are on, each does a %s update. Change with /aic updates full or quick.")
+                :format(updateDepth()))
+        else
+            say(("each automatic update does a %s update. Change with /aic updates full or /aic updates quick, or Settings on the panel.")
+                :format(updateDepth()))
+        end
+    elseif cmd == "settings" then
+        showSettings()
     elseif cmd == "panel" then
         if ns.panel and ns.panel.toggle then ns.panel.toggle() else say("the panel is not loaded; restart the game once after updating.") end
     elseif cmd == "probe" then
@@ -2376,6 +2499,7 @@ local function handleSlash(msg)
         print("  /aic sort       group your bags by advice: sell, auction, mail, bank, use, craft, quest, keep")
         print("  /aic panel      open or close your companion panel (also the minimap button)")
         print("  /aic reminder on|off  remind me to load new advice after /aic save")
+        print("  /aic updates full|quick  how much each automatic update checks (also Settings on the panel)")
         print("  /aic sort debug what the bag sort found, and why it last stopped")
     end
 end
@@ -2432,6 +2556,7 @@ ns.core = {
     takeSnapshot = function(reason) return takeSnapshot(reason) end,
     showFeedback = function(kind) return showFeedback(kind) end,
     showGoals = function() return showGoals() end,
+    showSettings = function() return showSettings() end,
     ADVICE_LABEL = ADVICE_LABEL,
 }
 

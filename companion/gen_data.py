@@ -41,7 +41,27 @@ def q(s):
     s = s.encode("ascii", "ignore").decode().replace("|", "/")  # the game treats | as a formatting escape
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
 PLAN_KEYS = ["headline", "headlineShort", "next", "questing", "professions", "gear", "talents", "bags", "blindspots",
-             "suggestedTalents", "basedOn", "upgrades"]
+             "suggestedTalents", "basedOn", "upgrades", "checked"]
+# What a quick automatic update covered (issue #67); a step may name its area so the panel can grey it.
+AREAS = ["quests", "gear", "bags", "professions", "talents", "goals"]
+def check_checked(cname, c):
+    ok = (isinstance(c, dict) and set(c) <= {"depth", "covered", "at", "fullAt"} and c.get("depth") == "quick"
+          and isinstance(c.get("covered"), list) and all(a in AREAS for a in c["covered"])
+          and isinstance(c.get("at"), str) and re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d", c["at"]) is not None
+          and (c.get("fullAt") is None or (isinstance(c["fullAt"], str)
+                                           and re.fullmatch(r"\d{4}-\d\d-\d\d", c["fullAt"]) is not None)))
+    if not ok:
+        sys.exit("bad \"checked\" for %s: use {\"depth\": \"quick\", \"covered\": [areas from %s], \"at\": "
+                 "\"YYYY-MM-DD HH:MM\", \"fullAt\": \"YYYY-MM-DD\"}; the companion's automatic updates write it"
+                 % (cname, ", ".join(AREAS)))
+def check_areas(cname, v):
+    if isinstance(v, list):
+        for x in v: check_areas(cname, x)
+    elif isinstance(v, dict):
+        if "area" in v and v["area"] not in AREAS:
+            sys.exit("bad \"area\" on step %s of %s: one of %s" % (v.get("id") or v.get("title") or "?", cname,
+                                                                    ", ".join(AREAS)))
+        for x in v.values(): check_areas(cname, x)
 # Upgrade options per gear slot (issue #62): the slot names the snapshot's equipment uses.
 GEAR_SLOTS = {"Head", "Neck", "Shoulder", "Back", "Chest", "Wrist", "Hands", "Waist", "Legs", "Feet", "Finger1",
               "Finger2", "Trinket1", "Trinket2", "MainHand", "OffHand", "Ranged"}
@@ -130,6 +150,8 @@ for cname, c in d.get("characters", {}).items():
             sys.exit("bad \"basedOn\" for %s: use {\"zone\": \"<snapshot.location.zone>\", \"snapshot\": "
                      "\"<snapshot.takenAtText>\"}" % cname)
     if "upgrades" in p: check_upgrades(cname, p["upgrades"])
+    if "checked" in p: check_checked(cname, p["checked"])
+    check_areas(cname, [p.get("next"), p.get("questing")])
     if "suggestedTalents" in p:   # the companion's main and second talent tree, while the player has not chosen
         st = p["suggestedTalents"]
         ok = (isinstance(st, dict) and set(st) <= {"main", "second"}

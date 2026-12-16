@@ -1474,3 +1474,129 @@ class LevelAndGoldRules(PanelTest):
         self.assertTrue(P.check(rule("money", c["money"]), f))
         self.assertFalse(P.check(rule("money", c["money"] + 1), f))
 
+
+
+class PartlyChecked(PanelTest):
+    """Issue #67: after a quick update the plan is only partly checked. The panel says what the quick
+    update covered, greys the steps it did not check, and the footer says so too."""
+
+    def plan(self, checked, extra_steps=()):
+        import copy
+        plan = copy.deepcopy(PLAN)
+        if checked is not None:
+            plan["characters"]["Testchar"]["checked"] = checked
+        plan["characters"]["Testchar"]["next"] += list(extra_steps)
+        return plan
+
+    def mark(self, g, covered=("quests", "bags"), full_at="2026-12-15", at=None):
+        today = g.lua.eval('date("%Y-%m-%d")')
+        m = {"depth": "quick", "covered": list(covered), "at": at or today + " 14:33"}
+        if full_at:
+            m["fullAt"] = full_at
+        return m
+
+    def show(self, checked, extra_steps=()):
+        probe = self.game()
+        mark = checked(probe)
+        g = self.game(data_source=data_file(self.plan(mark, extra_steps)))
+        f = self.open(g)
+        return g, f, to_py(f.lastRows)
+
+    def row(self, rows, start):
+        found = [r for r in rows if r.get("text", "").startswith(start)]
+        self.assertEqual(len(found), 1, [r.get("text") for r in rows])
+        return found[0]
+
+    def test_banner_says_what_the_quick_update_covered(self):
+        g, f, rows = self.show(lambda p: self.mark(p))
+        self.assertEqual(rows[0]["text"], "Partly checked. The quick update at 14:33 covered your quests and bags. "
+                                          "Gear, professions, talents and goals are from the full update on Dec 15.")
+        self.assertEqual(rows[0]["color"], [1, 0.6, 0.2])          # orange, as in the mockup
+
+    def test_steps_it_did_not_check_are_greyed(self):
+        g, f, rows = self.show(lambda p: self.mark(p))
+        bow = self.row(rows, "1. Equip the Hunting Bow")
+        self.assertEqual(bow["text"], "1. Equip the Hunting Bow (gear not checked since Dec 15)")
+        self.assertEqual(bow["color"], [0.66, 0.66, 0.66])
+        boar = self.row(rows, "2. Finish Boar Trouble")
+        self.assertEqual(boar["text"], "2. Finish Boar Trouble")          # quests were covered
+        self.assertIsNone(boar.get("color"))
+        eat = self.row(rows, "4. Eat before the fight")                    # no area: left as it is
+        self.assertIsNone(eat.get("color"))
+
+    def test_a_step_can_name_its_area(self):
+        step = {"id": "t-tal", "title": "Spend your talent point", "tag": "judgment", "area": "talents"}
+        g, f, rows = self.show(lambda p: self.mark(p), [step])
+        r = self.row(rows, "11. Spend your talent point")
+        self.assertTrue(r["text"].endswith("(talents not checked since Dec 15)"), r["text"])
+
+    def test_footer_says_partly_checked(self):
+        g, f, rows = self.show(lambda p: self.mark(p))
+        self.assertTrue(f.footer.text.endswith(", partly checked"), f.footer.text)
+
+    def test_without_an_earlier_full_update(self):
+        g, f, rows = self.show(lambda p: self.mark(p, full_at=None))
+        self.assertEqual(rows[0]["text"], "Partly checked. The quick update at 14:33 covered your quests and bags. "
+                                          "Gear, professions, talents and goals are from an earlier full update.")
+        bow = self.row(rows, "1. Equip the Hunting Bow")
+        self.assertEqual(bow["text"], "1. Equip the Hunting Bow (gear not checked in the quick update)")
+
+    def test_a_question_only(self):
+        g, f, rows = self.show(lambda p: self.mark(p, covered=()))
+        self.assertEqual(rows[0]["text"], "Partly checked. The quick update at 14:33 answered your question only. "
+                                          "Quests, gear, bags, professions, talents and goals are from the full update on Dec 15.")
+
+    def test_an_older_quick_update_names_its_day(self):
+        g, f, rows = self.show(lambda p: self.mark(p, at="2026-12-14 09:05", full_at="2026-12-10"))
+        self.assertTrue(rows[0]["text"].startswith("Partly checked. The quick update on Dec 14 covered"), rows[0]["text"])
+
+    def test_a_fully_checked_plan_shows_nothing(self):
+        g = self.game(data_source=data_file())
+        f = self.open(g)
+        rows = to_py(f.lastRows)
+        self.assertFalse(any(r.get("text", "").startswith("Partly checked") for r in rows))
+        self.assertNotIn("partly checked", f.footer.text)
+        self.assertIsNone(self.row(rows, "1. Equip the Hunting Bow").get("color"))
+
+    def gen(self, checked=None, area=None):
+        plan = self.plan(checked)
+        if area is not None:
+            plan["characters"]["Testchar"]["next"][0]["area"] = area
+        d = tempfile.mkdtemp()
+        src, out = os.path.join(d, "plans.json"), os.path.join(d, "AICompanion_Data.lua")
+        with open(src, "w", encoding="utf-8") as fh:
+            json.dump(plan, fh)
+        return subprocess.run([sys.executable, os.path.join(ROOT, "companion/gen_data.py"), src, out],
+                              capture_output=True, text=True)
+
+    def test_generator_checks_the_mark(self):
+        good = {"depth": "quick", "covered": ["quests"], "at": "2026-12-16 14:33", "fullAt": "2026-12-15"}
+        self.assertEqual(self.gen(good).returncode, 0)
+        self.assertEqual(self.gen(dict(good, covered=[])).returncode, 0)
+        self.assertEqual(self.gen({k: v for k, v in good.items() if k != "fullAt"}).returncode, 0)
+        for bad in ("quick", dict(good, depth="full"), dict(good, covered=["weather"]), dict(good, covered="quests"),
+                    {k: v for k, v in good.items() if k != "at"}, dict(good, at="yesterday"),
+                    dict(good, fullAt="Dec 15"), dict(good, extra=1)):
+            p = self.gen(bad)
+            self.assertNotEqual(p.returncode, 0, bad)
+            self.assertIn("checked", p.stderr, bad)
+
+    def test_generator_checks_a_step_area(self):
+        self.assertEqual(self.gen(area="gear").returncode, 0)
+        for bad in ("weather", 3, ""):
+            p = self.gen(area=bad)
+            self.assertNotEqual(p.returncode, 0, bad)
+            self.assertIn("area", p.stderr, bad)
+
+
+class SettingsButton(PanelTest):
+    """Issue #67: the panel's Settings button opens the add-on's settings window."""
+
+    def test_settings_button_opens_the_window(self):
+        g = self.game(data_source=data_file())
+        f = self.open(g)
+        b = f.settingsButton
+        self.assertEqual(b.text, "Settings")
+        b.scripts.OnClick(b)
+        self.assertTrue(g.lua.globals().AICompanionSettingsFrame.shown)
+        self.assertEqual(g.lua.eval("AICompanionSettingsFrame.strata"), "FULLSCREEN_DIALOG")

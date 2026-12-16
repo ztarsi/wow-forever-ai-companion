@@ -22,6 +22,8 @@ DEFAULTS = {
     "codex_model": None,       # use the CLI/account default unless explicitly selected
     "codex_cmd": None,
     "max_turns_per_run": 40,          # Claude only; a full reconciliation (issue #67) took up to 29 turns partly done
+    "quick_max_turns_per_run": 15,    # Claude only; the limit for a quick update (the player's choice in the game)
+    "update_depth": None,             # "full" or "quick" overrides the player's in-game choice; None follows it
     "max_budget_usd_per_run": None,   # Claude only; a dollar cap for API-key sign-ins, off unless set
     "show_cost": None,                # pay-per-use dollar equivalent: None shows it only with ANTHROPIC_API_KEY
     "reconcile_max_characters": 2,   # characters one run brings up to date, so one run's cost stays bounded
@@ -268,6 +270,32 @@ ALWAYS = ["snapshot.takenAtText", "snapshot.character", "snapshot.location"]
 # excerpt has what the plan is checked against: quests, gear, bags, professions, talents, goals.
 RECONCILE = ["snapshot.quests", "snapshot.questWatches", "snapshot.gear", "snapshot.equipment", "snapshot.bags",
              "snapshot.skills", "snapshot.talents", "goals", "later"]
+# The plan areas a quick update can bring up to date, and the changes that touch each (issue #67).
+AREAS = {
+    "quests": {"level_up", "level_bracket", "new_zone", "quest_added", "quest_gone", "quest_ready"},
+    "gear": {"level_up", "gear", "gear_empty", "repair", "broken"},
+    "bags": {"bags_full", "bank", "merchants"},
+    "professions": {"profession", "recipes", "trainers"},
+    "talents": {"level_up", "talents"},
+    "goals": {"level_up", "goals"},
+}
+AREA_ORDER = ["quests", "gear", "bags", "professions", "talents", "goals"]
+
+
+def covered_areas(kinds):
+    return [a for a in AREA_ORDER if AREAS[a] & set(kinds)]
+
+
+def depth_of(cfg, db):
+    """"quick" or "full" (the default): config.json's update_depth, else the player's choice in the game."""
+    chosen = cfg.get("update_depth") or (db.get("updateDepth") if isinstance(db, dict) else None)
+    return "quick" if chosen == "quick" else "full"
+
+
+def partly_checked(entry):
+    return isinstance(entry, dict) and isinstance(entry.get("checked"), dict)
+
+
 # Above this many characters the excerpt stays in the file only, to keep one run's cost bounded.
 PROMPT_SAVE_LIMIT = 120000
 
@@ -301,7 +329,7 @@ def choose_characters(cfg, chars, pending, plan):
     chosen = saved if None in keys else sorted(k for k in keys if k in chars)
     plans = (plan or {}).get("characters") or {}
     stale = [k for k in saved if k not in chosen and isinstance(plans.get(k.split("@")[0]), dict)
-             and based_on(plans[k.split("@")[0]]) != taken_at(chars[k])]
+             and (based_on(plans[k.split("@")[0]]) != taken_at(chars[k]) or partly_checked(plans[k.split("@")[0]]))]
     stale.sort(key=lambda k: based_on(plans[k.split("@")[0]]) or "")
     room = max(0, int(cfg.get("reconcile_max_characters") or 0) - len(chosen))
     return chosen + stale[:room], stale[room:]
@@ -309,23 +337,36 @@ def choose_characters(cfg, chars, pending, plan):
 
 def read_save_for(cfg, pending, plan=None):
     """The characters this run brings up to date, as plain JSON data, and the excerpt of them for
-    the prompt: the whole character plan's parts, plus what each pending change needs."""
+    the prompt: the whole character plan's parts, plus what each pending change needs. In a quick
+    update (issue #67) only the characters with changes, and for each that has a plan only the
+    parts its changes need; "covered" names the plan areas each one's update covers (None: all)."""
     db = load_db(cfg.saved_variables)
     chars = {k: v for k, v in (db.get("characters") or {}).items() if isinstance(v, dict)}
-    chosen, left = choose_characters(cfg, chars, pending, plan)
+    plans = (plan or {}).get("characters") or {}
+    quick = depth_of(cfg, db) == "quick" and all(c.get("character") for c in pending)
+    if quick:
+        chosen, left = sorted({c["character"] for c in pending if c["character"] in chars
+                               and isinstance(chars[c["character"]].get("snapshot"), dict)}), []
+    else:
+        chosen, left = choose_characters(cfg, chars, pending, plan)
     chars = plain({k: chars[k] for k in chosen})
     questions = plain([q for q in lst(db.get("questions")) if isinstance(q, dict) and q.get("character") in chars])
     full = {"characters": chars, "questions": questions}
-    plans = (plan or {}).get("characters") or {}
-    excerpt, targets = {}, []
+    excerpt, targets, covered = {}, [], {}
     for key, store in chars.items():
         kinds = {c["kind"] for c in pending if c.get("character") in (key, None)}
         entry = plans.get(key.split("@")[0])
-        targets.append("%s: %s; newest save %s" % (
+        areas = covered_areas(kinds) if quick and isinstance(entry, dict) else None
+        if areas is not None and len(areas) == len(AREA_ORDER):
+            areas = None
+        covered[key] = areas
+        targets.append("%s: %s; newest save %s%s" % (
             key, "plan made from the save of %s" % (based_on(entry) or "an unknown time") if isinstance(entry, dict)
-            else "no plan yet", taken_at(store) or "unknown"))
+            else "no plan yet", taken_at(store) or "unknown",
+            "" if areas is None else "; quick update: %s" % (", ".join(areas) or "only the player's question")))
+        parts = set(RECONCILE) if areas is None else {"later"}
         part = {}
-        for need in ALWAYS + sorted(set(RECONCILE) | {n for k in kinds for n in NEEDS.get(k, [])}):
+        for need in ALWAYS + sorted(parts | {n for k in kinds for n in NEEDS.get(k, [])}):
             where, _, name = need.rpartition(".")
             source = store.get("snapshot") if where else store
             if isinstance(source, dict) and source.get(name) is not None:
@@ -336,7 +377,8 @@ def read_save_for(cfg, pending, plan=None):
         excerpt[key] = part
     if any(c["kind"] == "question" for c in pending) and questions:
         excerpt["questions"] = questions
-    return {"full": full, "excerpt": excerpt, "chosen": chosen, "left": left, "targets": targets}
+    return {"full": full, "excerpt": excerpt, "chosen": chosen, "left": left, "targets": targets,
+            "covered": covered, "depth": "quick" if any(a is not None for a in covered.values()) else "full"}
 
 
 def write_extract(cfg, pending, plan=None):
@@ -387,11 +429,13 @@ def owned_items(store):
     return {norm(n) for n in names if n}
 
 
-def check_plan(plan, full, chosen):
+def check_plan(plan, full, chosen, covered=None):
     """What visibly shows the AI did not bring a character up to date. Problems are certain from
-    the save alone and stop publication; notes may be right (a quest to pick up) and are reported."""
+    the save alone and stop publication; notes may be right (a quest to pick up) and are reported.
+    A quick update's quests are checked only when it covered them (covered: key -> areas or None)."""
     problems, notes = [], []
     for key in chosen:
+        areas = (covered or {}).get(key)
         store = full["characters"].get(key) or {}
         snap = store.get("snapshot") or {}
         name = key.split("@")[0]
@@ -405,13 +449,15 @@ def check_plan(plan, full, chosen):
         text = norm(plan_text(p))
         active = {norm(q["title"]): q["title"] for q in lst(snap.get("quests"))
                   if isinstance(q, dict) and isinstance(q.get("title"), str)}
+        if areas is not None and "quests" not in areas:
+            active = {}
         missing = [t for n, t in active.items() if n not in text]
         if missing:
             problems.append("%s: active quest(s) named nowhere in the plan: %s" % (name, ", ".join(missing)))
         cq = snap.get("completedQuests")
         done = ({norm(q["title"]) for q in lst(cq.get("quests")) if isinstance(q, dict) and isinstance(q.get("title"), str)}
                 if isinstance(cq, dict) else None)
-        for t in sorted(set(quest_rules(p))):
+        for t in sorted(set(quest_rules(p)) if areas is None or "quests" in areas else ()):
             if norm(t) in active:
                 continue
             if done is not None and norm(t) in done:
@@ -423,6 +469,108 @@ def check_plan(plan, full, chosen):
             if norm(item) not in owned:
                 notes.append('%s: item note for "%s", not in the bags, bank or gear' % (name, item))
     return problems, notes
+
+
+def quest_only(rule):
+    """The quest titles a done rule waits for when it waits for nothing else, else None."""
+    if isinstance(rule, dict) and set(rule) == {"questDone"} and isinstance(rule["questDone"], str):
+        return [rule["questDone"]]
+    if isinstance(rule, dict) and set(rule) == {"all"} and isinstance(rule["all"], list) and rule["all"]:
+        titles = [quest_only(r) for r in rule["all"]]
+        return None if None in titles else [t for ts in titles for t in ts]
+    return None
+
+
+def tidy_plan(plan, full, chosen, pending):
+    """Remove, without the AI (issue #67), steps that wait only for quests the player finished or
+    dropped and is no longer on, and item notes for items the player no longer carries and the plan
+    names nowhere else. Steps the player put off with Do later stay. Returns how many of each."""
+    count = {"steps": 0, "items": 0}
+    for key in chosen:
+        store = full["characters"].get(key) or {}
+        snap = store.get("snapshot") or {}
+        p = (plan.get("characters") or {}).get(key.split("@")[0])
+        if not isinstance(p, dict):
+            continue
+        active = {norm(q.get("title")) for q in lst(snap.get("quests")) if isinstance(q, dict) and q.get("title")}
+        cq = snap.get("completedQuests")
+        over = {norm(q.get("title")) for q in lst(cq.get("quests")) if isinstance(q, dict) and q.get("title")} \
+            if isinstance(cq, dict) else set()
+        over |= {norm(c["quest"]) for c in pending if c.get("character") == key and c.get("quest")}
+        later = set(store.get("later") or {}) if isinstance(store.get("later"), dict) else set()
+
+        def keep(step):
+            titles = quest_only(step.get("done")) if isinstance(step, dict) else None
+            if not titles or step.get("id") in later:
+                return True
+            if all(norm(t) in over and norm(t) not in active for t in titles):
+                count["steps"] += 1
+                return False
+            return True
+
+        if isinstance(p.get("next"), list):
+            p["next"] = [s for s in p["next"] if keep(s)]
+            if not p["next"]:
+                del p["next"]
+        if isinstance(p.get("questing"), list):
+            groups = []
+            for g in p["questing"]:
+                if isinstance(g, dict) and isinstance(g.get("steps"), list) and g["steps"]:
+                    g["steps"] = [s for s in g["steps"] if keep(s)]
+                    if not g["steps"]:
+                        continue
+                groups.append(g)
+            p["questing"] = groups
+            if not groups:
+                del p["questing"]
+        if isinstance(p.get("items"), dict) and isinstance(store.get("bank"), dict):
+            owned = owned_items(store)
+            for item in sorted(p["items"]):
+                rest = norm(plan_text({k: v for k, v in p.items() if k != "items"}))
+                if norm(item) not in owned and norm(item) not in rest:
+                    del p["items"][item]
+                    count["items"] += 1
+            if not p["items"]:
+                del p["items"]
+    return count
+
+
+def tidied_text(count):
+    parts = []
+    if count["steps"]:
+        parts.append("%d old quest step%s" % (count["steps"], "" if count["steps"] == 1 else "s"))
+    if count["items"]:
+        parts.append("%d item note%s" % (count["items"], "" if count["items"] == 1 else "s"))
+    return " Tidied: %s." % ", ".join(parts) if parts else ""
+
+
+def mark_checked(plan, save, original, store, at):
+    """Mark each quick-updated character's plan partly checked, and clear the mark of each one a
+    full update covered (issue #67). True when the plan changed."""
+    changed = False
+    old_plans = (original or {}).get("characters") or {}
+    full_at = store.load("full_updates.json", {})
+    for key in save["chosen"]:
+        name = key.split("@")[0]
+        p = (plan.get("characters") or {}).get(name)
+        if not isinstance(p, dict):
+            continue
+        areas = save["covered"].get(key)
+        if areas is not None:
+            prev = old_plans.get(name, {}).get("checked") if partly_checked(old_plans.get(name)) else {}
+            union = set(areas) | {a for a in lst(prev.get("covered")) if a in AREAS}
+            if len(union) < len(AREA_ORDER):
+                mark = {"depth": "quick", "covered": [a for a in AREA_ORDER if a in union], "at": at}
+                since = prev.get("fullAt") or full_at.get(key)
+                if since:
+                    mark["fullAt"] = since
+                p["checked"] = mark
+                changed = True
+                continue
+        if "checked" in p:
+            del p["checked"]
+            changed = True
+    return changed
 
 
 def excerpt_text(excerpt):
@@ -594,7 +742,7 @@ rule_path = providers.rule_path
 shell_path = providers.shell_path
 
 
-def prompt_for(cfg, pending, excerpt=None, targets=None, last_check=None):
+def prompt_for(cfg, pending, excerpt=None, targets=None, last_check=None, covered=None):
     kinds = {c["kind"] for c in pending}
     web = sorted(kinds & set(cfg["web_research_on"]))
     tags = ("Tag a fact `game` only when the save shows it; a fact you did not look up and cannot see in "
@@ -614,6 +762,29 @@ def prompt_for(cfg, pending, excerpt=None, targets=None, last_check=None):
     if last_check:
         who += ("   The last automatic update was not published because: %s. Fix these too.\n"
                 % "; ".join(last_check))
+    tidy = ("   The watcher itself removes steps that wait only for quests the player finished or dropped, and\n"
+            "   item notes for items the player no longer carries.\n")
+    quick = covered and any(a is not None for a in covered.values())
+    if quick:
+        checks_quests = any(a is None or "quests" in a for a in covered.values())
+        step2 = ("2. Update only the affected parts of each of these characters' plans (a quick update, the player's\n"
+                 "   choice; rule 14 of the guide):\n{who}   Change only the plan areas named for each character, from\n"
+                 "   the save parts above, and answer the player's questions. Leave every other part as it is: the\n"
+                 "   watcher marks it partly checked until the next full update. A character with no plan yet, or\n"
+                 "   named without a quick update, gets a full plan. Set basedOn to the newest save's zone and\n"
+                 "   takenAtText.\n"
+                 "   The watcher refuses to publish the plan when a character's basedOn is not its newest save%s.\n"
+                 % (", when an active quest is named nowhere in a plan whose quests were updated, or when a step\n"
+                    "   waits for a quest already done" if checks_quests else "")) + tidy
+    else:
+        step2 = """2. Bring each of these characters fully up to date with its newest save, as rule 14 of the guide says:
+{who}   For each one, confirm, correct or remove every step, the headline, profession notes, upgrades, item notes,
+   talents and bag notes, and answer the player's questions. Remove a step whose quest is no longer in the log,
+   unless the player put it off with Do later and it is still possible. Place every active quest. Order the steps
+   from where the player stands now. Only then set basedOn to the newest save's zone and takenAtText.
+   The watcher refuses to publish the plan when a character's basedOn is not its newest save, when an active
+   quest is named nowhere in its plan, or when a step waits for a quest already done.
+""" + tidy
     text = """You are the player's WoW Forever AI companion, running automatically after the game saved. Follow the guide at {guide} (read only the sections you need).
 
 What changed since the last automatic update (found by a script):
@@ -623,14 +794,7 @@ Do this:
 1. Read {plans}. The watcher has already read the game's save for you. Do not run programs or write scripts.
 {save_part}   Anything else from the save is in {extract} as indented JSON, one entry per character
    (snapshot, bank, recipes, trainers, merchants, goals): search it for what you need; do not read it whole.
-2. Bring each of these characters fully up to date with its newest save, as rule 14 of the guide says:
-{who}   For each one, confirm, correct or remove every step, the headline, profession notes, upgrades, item notes,
-   talents and bag notes, and answer the player's questions. Remove a step whose quest is no longer in the log,
-   unless the player put it off with Do later and it is still possible. Place every active quest. Order the steps
-   from where the player stands now. Only then set basedOn to the newest save's zone and takenAtText.
-   The watcher refuses to publish the plan when a character's basedOn is not its newest save, when an active
-   quest is named nowhere in its plan, or when a step waits for a quest already done.
-3. Read plans.json back and check it. Keep every other character, and the ID of every step that stays.
+{step2}3. Read plans.json back and check it. Keep every other character, and the ID of every step that stays.
 4. Stop after updating plans.json. The Python watcher will validate it, generate the data add-on,
    verify the generated file and notify the player. Do not edit the game folder or run gen_data.py.
 
@@ -644,14 +808,22 @@ plans.json: the watcher deletes anything else this run leaves in the folder. The
 Finish with two to four plain sentences describing the plan changes. Do not claim the game has been updated yet.""".format(
         guide=shell_path(os.path.join(TOOLS, "SKILL.md")), changes="\n".join("- " + c["text"] for c in pending),
         plans=shell_path(cfg.plans), extract=shell_path(snapshot_extract(cfg)), research=research,
-        save_part=save_part, who=who)
+        save_part=save_part, step2=step2.replace("{who}", who))
     return text, bool(web)
 
 
 def run_ai(cfg, store, pending, save=None):
     save = save or {}
-    prompt, web = prompt_for(cfg, pending, save.get("excerpt"), save.get("targets"), store.load("last_check.json", None))
-    cmd, stdin = cfg.provider.command(cfg, prompt, web)
+    prompt, web = prompt_for(cfg, pending, save.get("excerpt"), save.get("targets"), store.load("last_check.json", None),
+                             save.get("covered"))
+    depth = save.get("depth") or "full"
+    limit = cfg.get("max_turns_per_run")
+    if depth == "quick" and cfg.get("quick_max_turns_per_run"):
+        cfg["max_turns_per_run"] = cfg["quick_max_turns_per_run"]
+    try:
+        cmd, stdin = cfg.provider.command(cfg, prompt, web)
+    finally:
+        cfg["max_turns_per_run"] = limit
     started = now()
     atomic_write(cfg.running_marker, "%d %s\n" % (os.getpid(), stamp(started)))
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -672,7 +844,7 @@ def run_ai(cfg, store, pending, save=None):
            "provider": cfg.provider.name, "model": cfg["model"] or "CLI default", "web": web,
            **{k: res.get(k) for k in ("cost_usd", "turns", "input_tokens", "output_tokens",
                                       "cache_read_tokens", "cache_write_tokens", "subtype")},
-           "ok": code == 0 and bool(res.get("ok")), "kinds": sorted({c["kind"] for c in pending})}
+           "ok": code == 0 and bool(res.get("ok")), "kinds": sorted({c["kind"] for c in pending}), "depth": depth}
     usage = "; ".join(x for x in (usage_text(rec), cost_text(cfg, rec)) if x)
     atomic_write(os.path.join(cfg.log_dir, "last_result.txt"),
                  (res.get("result") or out or "") + ("\n\n[stderr]\n" + err if err else "")
@@ -828,6 +1000,18 @@ def publish_plan(cfg, store, before):
     return "Advice updated. Type /reload in the game."
 
 
+def vet_plan(cfg):
+    """Run gen_data.py's checks on plans.json exactly as the AI left it, before anything tidies it,
+    so tidying never turns a plan the generator would refuse into one it accepts."""
+    with tempfile.TemporaryDirectory(dir=cfg.home, prefix="vet-") as stage:
+        p = subprocess.run([cfg["python"], os.path.join(TOOLS, "gen_data.py"), cfg.plans,
+                            os.path.join(stage, "AICompanion_Data.lua"), "--automatic"],
+                           capture_output=True, text=True, timeout=60,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if p.returncode:
+        raise ValueError("gen_data.py rejected the plan: " + (p.stderr or p.stdout).strip())
+
+
 def atomic_bytes(path, content):
     with open(path + ".new", "wb") as f:
         f.write(content)
@@ -872,9 +1056,14 @@ def decide(cfg, mode, notify=None, out=print):
                 continue
             new = summarize(key, cstore, db, cfg)
             seen = set(state["zones"].get(key, []))
-            for kind, text in changes(state["chars"].get(key), new, seen, cfg):
+            old = state["chars"].get(key)
+            gone = [old["quests"][q]["title"] for q in sorted(old["quests"].keys() - new["quests"].keys())] if old else []
+            for kind, text in changes(old, new, seen, cfg):
                 if kind not in QUIET:
-                    found.append({"kind": kind, "text": text, "at": stamp(), "character": key})
+                    c = {"kind": kind, "text": text, "at": stamp(), "character": key}
+                    if kind == "quest_gone" and gone:
+                        c["quest"] = gone.pop(0)    # the watcher tidies its steps (issue #67)
+                    found.append(c)
             if new["zone"]:
                 seen.add(new["zone"])
             state["chars"][key], state["zones"][key] = new, sorted(seen)
@@ -914,7 +1103,8 @@ def decide(cfg, mode, notify=None, out=print):
         except Exception:
             save = {}
         out("\n--- prompt that would be sent ---\n" + prompt_for(
-            cfg, pending, save.get("excerpt"), save.get("targets"), store.load("last_check.json", None))[0])
+            cfg, pending, save.get("excerpt"), save.get("targets"), store.load("last_check.json", None),
+            save.get("covered"))[0])
         return
     if block:
         return store.log("AI run deferred: %s" % block)
@@ -960,13 +1150,23 @@ def decide(cfg, mode, notify=None, out=print):
             if notify:
                 notify("AI Companion", "No update: the AI did not change your plan. " + why + used)
             return
-        problems, notes = [], []
+        try:
+            vet_plan(cfg)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            rec["ok"] = False
+            rec["publication_error"] = str(e)
+            atomic_write(cfg.plans, before)
+            store.log("publication failed; restored plan, changes kept pending: %s" % e)
+            return
+        problems, notes, tidied, plan = [], [], {"steps": 0, "items": 0}, None
         try:
             with open(cfg.plans, encoding="utf-8") as f:
                 proposed = f.read()
-            problems, notes = check_plan(json.loads(proposed), save["full"], save["chosen"])
-        except (OSError, ValueError, AttributeError):
-            pass                                        # publish_plan names what is wrong with the file
+            plan = json.loads(proposed)
+            tidied = tidy_plan(plan, save["full"], save["chosen"], pending)
+            problems, notes = check_plan(plan, save["full"], save["chosen"], save["covered"])
+        except (OSError, ValueError, AttributeError, TypeError):
+            plan = None                                 # publish_plan names what is wrong with the file
         if problems:
             # The plan visibly misses part of the newest save: keep the old one (issue #67).
             rec["ok"], rec["outcome"], rec["problems"] = False, "refused", problems
@@ -979,6 +1179,12 @@ def decide(cfg, mode, notify=None, out=print):
                 notify("AI Companion", "Not published: the AI's plan was incomplete. "
                        + in_brief("; ".join(problems)) + used)
             return
+        if plan is not None and (mark_checked(plan, save, original, store, now().strftime("%Y-%m-%d %H:%M"))
+                                 or tidied["steps"] or tidied["items"]):
+            atomic_write(cfg.plans, json.dumps(plan, indent=2, ensure_ascii=False) + "\n")
+        if tidied["steps"] or tidied["items"]:
+            rec["tidied"] = tidied
+            store.log("removed without the AI:" + tidied_text(tidied)[len(" Tidied:"):])
         try:
             message = publish_plan(cfg, store, before)
             goals = [c for c in pending if c.get("kind") == "goals"]
@@ -995,6 +1201,16 @@ def decide(cfg, mode, notify=None, out=print):
             os.remove(os.path.join(cfg.state_dir, "last_check.json"))
         except OSError:
             pass
+        fulls = [k for k in save["chosen"] if save["covered"].get(k) is None]
+        if fulls:
+            done_full = store.load("full_updates.json", {})
+            done_full.update({k: now().strftime("%Y-%m-%d") for k in fulls})
+            store.save("full_updates.json", done_full)
+        message += tidied_text(tidied)
+        quick = {k.split("@")[0]: a for k, a in save["covered"].items() if a is not None}
+        if quick:
+            message += " Quick update: %s; the rest is marked partly checked." % "; ".join(
+                "%s %s" % (n, ", ".join(a) or "question only") for n, a in sorted(quick.items()))
         if notes:
             store.log("plan published; worth a look: " + "; ".join(notes))
             message += " Check: " + in_brief("; ".join(notes), 160)

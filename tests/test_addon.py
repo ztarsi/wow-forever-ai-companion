@@ -1713,3 +1713,76 @@ class GearCheck(GameTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UpdateDepthSetting(GameTest):
+    """Issue #67: the player chooses how much each automatic update checks, in a settings window
+    or with /aic updates. The companion reads the choice from the saved data."""
+    AUTO = ReloadReminder.AUTO
+    MANUAL = ReloadReminder.MANUAL
+
+    def said(self, g, text):
+        return any(text in l for l in g.chat())
+
+    def test_default_is_full(self):
+        g = self.game(data_source=self.AUTO)
+        g.slash("/aic updates")
+        self.assertTrue(self.said(g, "full update"), g.chat())
+        self.assertIsNone(g.db().get("updateDepth"))
+
+    def test_choose_quick_then_full(self):
+        g = self.game(data_source=self.AUTO)
+        g.slash("/aic updates quick")
+        self.assertEqual(g.db()["updateDepth"], "quick")
+        self.assertTrue(self.said(g, "quick update"), g.chat())
+        g.slash("/aic updates full")
+        self.assertEqual(g.db()["updateDepth"], "full")
+        g.slash("/aic save")                                # kept across the reload, for the companion to read
+        self.assertEqual(g.disk()["updateDepth"], "full")
+
+    def test_says_when_automatic_updates_are_off(self):
+        g = self.game(data_source=self.MANUAL)
+        g.slash("/aic updates")
+        self.assertTrue(self.said(g, "Automatic updates are off"), g.chat())
+
+    def test_help_lists_the_command(self):
+        g = self.game()
+        g.slash("/aic help")
+        self.assertTrue(self.said(g, "/aic updates full|quick"), g.chat())
+
+    def window(self, g):
+        g.slash("/aic settings")
+        return g.lua.globals().AICompanionSettingsFrame
+
+    def test_window_offers_the_choice(self):
+        g = self.game(data_source=self.AUTO)
+        f = self.window(g)
+        self.assertTrue(f.shown)
+        self.assertTrue(g.lua.eval("AICompanionSettingsFrame.parent == UIParent"))
+        self.assertEqual(f.title.text, "AI Companion settings")
+        self.assertTrue(f.fullButton.shown and f.quickButton.shown)
+        self.assertTrue(f.fullButton.checked)               # full by default
+        self.assertFalse(f.quickButton.checked)
+        self.assertIn("Either way", f.note.text)
+        f.quickButton.scripts.OnClick(f.quickButton)
+        self.assertEqual(g.db()["updateDepth"], "quick")
+        self.assertTrue(f.quickButton.checked)
+        self.assertFalse(f.fullButton.checked)
+        f.fullButton.scripts.OnClick(f.fullButton)
+        self.assertEqual(g.db()["updateDepth"], "full")
+        self.assertTrue(f.fullButton.checked)
+
+    def test_window_shows_the_saved_choice(self):
+        g = self.game(data_source=self.AUTO)
+        g.slash("/aic updates quick")
+        f = self.window(g)
+        self.assertTrue(f.quickButton.checked)
+        self.assertFalse(f.fullButton.checked)
+
+    def test_window_without_automatic_updates(self):
+        g = self.game(data_source=self.MANUAL)
+        f = self.window(g)
+        self.assertTrue(f.shown)
+        self.assertFalse(f.fullButton.shown)
+        self.assertFalse(f.quickButton.shown)
+        self.assertIn("Automatic updates are off", f.note.text)
