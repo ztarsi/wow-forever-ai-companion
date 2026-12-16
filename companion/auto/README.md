@@ -67,6 +67,8 @@ When a limit is reached, changes wait for the next allowed time. Failed runs cou
 
 A run that leaves `plans.json` unchanged is not an update: nothing is published, the notification says "No update" with the AI's own reason, the run counts as failed in the report, and the changes stay queued. They are not sent again on their own; they go along with the next new change (or `python aic_auto.py force`).
 
+Before publishing, the watcher compares the AI's new plan with the save. If the plan still describes an older save, leaves out an active quest, or waits on a quest already handed in, it is held back: the notification starts "Not published", the AI's attempt is kept as `logs/rejected_plan.json`, your current plan stays in place, and the next run is told what to fix. Smaller doubts (an item note for something you no longer carry, a quest the save cannot confirm) are published and listed in the notification after "Check:".
+
 Settings, state and logs are stored outside the repository and game:
 
 - **Windows:** `%APPDATA%\AICompanion\auto`
@@ -80,7 +82,8 @@ Settings, state and logs are stored outside the repository and game:
 | `model` | `sonnet` | Existing Claude model setting only |
 | `codex_model` | null | Codex model override; null uses the CLI/account default |
 | `claude_cmd`, `codex_cmd` | discovered | Provider executable as an argument list |
-| `max_budget_usd_per_run` | 0.75 | Claude only; unsupported by Codex |
+| `max_budget_usd_per_run` | 1.5 | Claude only; unsupported by Codex |
+| `reconcile_max_characters` | 2 | Most characters brought fully up to date in one run; the rest follow in later runs |
 | `enabled` | true | Pauses the watcher when false |
 | `companion_dir` | Documents/AI Companion | Private persistent folder containing `plans.json` |
 | `game_dir`, `account` | discovered | Game and account folders |

@@ -35,7 +35,12 @@ else:
     count_path = os.path.join(home, "codex_count")
     count = int(open(count_path).read()) + 1 if os.path.exists(count_path) else 1
     open(count_path, "w").write(str(count))
-    plan["characters"]["Testchar"] = {"headline": "Your next step is in town (update %d)." % count}
+    # Issue #67: a proper update reconciles each character the watcher handed over.
+    seen = json.load(open(".automation-snapshot.json", encoding="utf-8"))["characters"]
+    snap = seen["Testchar@Testrealm"]["snapshot"]
+    plan["characters"]["Testchar"] = {
+        "headline": "Your next step is in town (update %d): %s." % (count, ", ".join(q["title"] for q in snap["quests"])),
+        "basedOn": {"zone": snap["location"]["zone"], "snapshot": snap["takenAtText"]}}
     if mode == "bad_tip":
         plan["characters"]["Testchar"]["items"] = {"Test Item": {"action": "carry", "tip": "x" * 49}}
     json.dump(plan, open("plans.json", "w"))
@@ -103,7 +108,7 @@ class CodexAutomation(AutoTest):
         self.assertEqual(self.store().load("pending.json", None), [])
         with open(self.cfg().data_lua) as f:
             data = f.read()
-        self.assertIn("Your next step is in town (update 1).", data)
+        self.assertIn("Your next step is in town (update 1): Boar Trouble.", data)
         self.assertIn("automatic = true", data, "watcher-published data turns on the in-game reminder")
         self.assertIn("Fully restart", notifications[0][1])
         self.assertFalse(os.path.exists(self.cfg().running_marker))

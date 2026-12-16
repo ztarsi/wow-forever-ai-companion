@@ -36,7 +36,22 @@ else:
     count_path = os.path.join(home, "claude_count")
     count = int(open(count_path).read()) + 1 if os.path.exists(count_path) else 1
     open(count_path, "w").write(str(count))
-    plan["characters"].setdefault("Testchar", {})["headline"] = "Plan update %d by the stand-in." % count
+    # Issue #67: a proper update reconciles every character the watcher handed over.
+    chars = (seen or {}).get("characters") or {"Testchar@Testrealm": {}}
+    for key, store in chars.items():
+        snap = store.get("snapshot") or {}
+        entry = plan["characters"].setdefault(key.split("@")[0], {})
+        titles = [] if mode == "skip_quest" else [q["title"] for q in snap.get("quests") or [] if q.get("title")]
+        entry["headline"] = "Plan update %d by the stand-in. Quests: %s." % (count, ", ".join(titles) or "none")
+        entry["basedOn"] = {"zone": (snap.get("location") or {}).get("zone") or "Somewhere",
+                            "snapshot": "long ago" if mode == "stale_basedon" else snap.get("takenAtText")}
+        step = {"id": "s-1", "title": "A step", "detail": "Somewhere.", "tag": "game"}
+        if mode == "done_step":
+            entry["next"] = [dict(step, done={"questDone": "Old Errand"})]
+        elif mode == "pickup":
+            entry["next"] = [dict(step, done={"all": [{"level": 1}, {"questDone": "Wolf Hunt"}]})]
+        elif mode == "ghost_item":
+            entry["items"] = {"Ghost Item": {"action": "carry", "tip": "Keep it."}}
     json.dump(plan, open("plans.json", "w"))
 if mode == "helper":
     open("aic_read_tmp.py", "w").write("print('helper')")
@@ -48,16 +63,25 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "nu
 
 
 def snapshot_lua(level=21, zone="Testvale", quests=(("101", "Boar Trouble", False),), talent=0,
-                 bank="2026-11-01 10:00:00", free=10, questions=(), goals=None):
+                 bank="2026-11-01 10:00:00", free=10, questions=(), goals=None, taken="now",
+                 completed=None, others=()):
+    """completed: titles of finished quests (None: not captured). others: (name, takenAtText) of
+    more characters on the realm, each with a small snapshot of its own (issue #67)."""
     q = ", ".join('{ questID = %s, title = "%s", complete = %s }' % (i, t, "true" if r else "false")
                   for i, t, r in quests)
     asks = ", ".join('{ character = "Testchar@Testrealm", text = "%s" }' % t for t in questions)
+    done = "" if completed is None else "\n      completedQuests = { count = %d, quests = { %s } }," % (
+        len(completed), ", ".join('{ id = %d, title = "%s" }' % (900 + n, t) for n, t in enumerate(completed)))
+    more = "".join("""
+    ["%s@Testrealm"] = { snapshot = { takenAtText = "%s", character = { name = "%s", level = 30 },
+      location = { zone = "Otherdale" }, quests = { { questID = 7, title = "%s Errand" } } } },""" % (n, t, n, n)
+                   for n, t in others)
     return """AICompanionDB = {
   questions = { %s },
-  characters = { ["Testchar@Testrealm"] = {
+  characters = {%s ["Testchar@Testrealm"] = {
     bank = { seenAtText = "%s" },%s
     snapshot = {
-      takenAtText = "now",
+      takenAtText = "%s",%s
       character = { name = "Testchar", level = %d, unspentTalentPoints = %d },
       location = { zone = "%s" },
       quests = { %s },
@@ -67,7 +91,7 @@ def snapshot_lua(level=21, zone="Testvale", quests=(("101", "Boar Trouble", Fals
     },
   } },
 }
-""" % (asks, bank, goals_lua(goals), level, talent, zone, q, free)
+""" % (asks, more, bank, goals_lua(goals), taken, done, level, talent, zone, q, free)
 
 
 def goals_lua(goals):
@@ -332,8 +356,11 @@ class UnattendedRun(AutoTest):
         self.assertEqual(char["snapshot"]["character"]["level"], 22)
         self.assertEqual(char["snapshot"]["quests"][0]["title"], "Boar Trouble")
         self.assertEqual(char["snapshot"]["location"]["zone"], "Testvale")
-        self.assertNotIn("bags", char["snapshot"], "a level-up does not need the bags")
-        self.assertNotIn("bank", char)
+        # Issue #67: every update reconciles the whole character, so the bags and gear come too.
+        self.assertEqual(char["snapshot"]["bags"][0]["free"], 10)
+        self.assertEqual(char["snapshot"]["equipment"][0]["name"], "Worn Vest")
+        self.assertEqual(char["snapshot"]["skills"]["professions"][0]["name"], "Skinning")
+        self.assertNotIn("bank", char, "the bank only comes with a bank change")
 
     def test_each_kind_of_change_brings_its_own_part(self):
         self.decide()
@@ -415,6 +442,148 @@ class UnattendedRun(AutoTest):
         self.assertTrue(os.path.exists(mine), "files that were there before stay")
         self.assertEqual(self.store().runs()[-1]["removed_files"], ["aic_read_tmp.py"])
         self.assertTrue(os.path.exists(self.cfg().data_lua), "the plan update itself still goes out")
+
+    def config_update(self, **values):
+        p = os.path.join(self.home, "config.json")
+        with open(p) as f:
+            config = json.load(f)
+        config.update(values)
+        with open(p, "w") as f:
+            json.dump(config, f)
+
+
+class Reconciliation(AutoTest):
+    """Issue #67: every automatic update brings the whole character plan up to date with the
+    newest save, and the watcher refuses to publish a plan that visibly did not."""
+
+    def plan(self, characters):
+        with open(self.cfg().plans, "w") as f:
+            json.dump({"characters": characters}, f)
+
+    def run_once(self, mode="update", **snapshot):
+        """A baseline, then a level-up with the given snapshot; returns the notifications."""
+        self.mode(mode)
+        self.write(**snapshot)
+        self.decide()
+        self.write(level=22, **snapshot)
+        notes = []
+        core.decide(self.cfg(), "now", notify=lambda *a: notes.append(a), out=lambda *a: None)
+        return notes
+
+    def prompt(self):
+        args = self.claude_args()["args"]
+        return args[args.index("-p") + 1]
+
+    def saw(self):
+        with open(os.path.join(self.home, "claude_saw.json")) as f:
+            return json.load(f)
+
+    def read_plan(self):
+        with open(self.cfg().plans) as f:
+            return json.load(f)
+
+    def assert_refused(self, notes, *words):
+        rec = self.store().runs()[-1]
+        self.assertFalse(rec["ok"])
+        self.assertEqual(rec["outcome"], "refused")
+        self.assertFalse(os.path.exists(self.cfg().data_lua), "nothing published")
+        self.assertEqual(self.read_plan(), {"characters": {}}, "the plan is put back as it was")
+        self.assertTrue(os.path.exists(os.path.join(self.cfg().log_dir, "rejected_plan.json")),
+                        "the refused plan is kept for a look")
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0][1].startswith("Not published:"), notes[0][1])
+        for w in words:
+            self.assertIn(w, notes[0][1])
+        pending = self.store().load("pending.json", [])
+        self.assertEqual([c["kind"] for c in pending], ["level_up"], "the change is not lost")
+        self.assertTrue(all(c.get("tried") for c in pending), "and not paid for again until a new change")
+
+    def test_the_prompt_asks_for_a_full_reconciliation(self):
+        self.run_once()
+        prompt = self.prompt()
+        self.assertNotIn("Update only the affected parts", prompt)
+        self.assertIn("Bring each of these characters fully up to date", prompt)
+        self.assertIn("Testchar@Testrealm", prompt)
+        self.assertIn("every active quest", prompt)
+        self.assertIn("basedOn", prompt)
+        self.assertIn("unverified", prompt, "facts not in the save and not looked up are unverified")
+
+    def test_a_careful_update_is_published(self):
+        notes = self.run_once()
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        self.assertTrue(os.path.exists(self.cfg().data_lua))
+        self.assertEqual(self.read_plan()["characters"]["Testchar"]["basedOn"]["snapshot"], "now")
+        self.assertNotIn("Check", notes[0][1])
+
+    def test_a_plan_that_leaves_out_an_active_quest_is_refused(self):
+        self.assert_refused(self.run_once("skip_quest"), "Boar Trouble")
+
+    def test_a_plan_not_based_on_the_newest_save_is_refused(self):
+        self.assert_refused(self.run_once("stale_basedon"), "basedOn")
+
+    def test_a_step_for_a_quest_already_done_is_refused(self):
+        self.assert_refused(self.run_once("done_step", completed=["Old Errand"]), "Old Errand")
+
+    def test_without_the_completed_list_a_quest_step_is_only_noted(self):
+        notes = self.run_once("done_step")
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        self.assertIn("Old Errand", notes[0][1])
+
+    def test_a_quest_step_neither_active_nor_done_is_only_noted(self):
+        """It may be a quest to pick up: worth a look, not a refusal."""
+        notes = self.run_once("pickup", completed=["Old Errand"])
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        self.assertTrue(os.path.exists(self.cfg().data_lua))
+        self.assertIn("Check:", notes[0][1])
+        self.assertIn("Wolf Hunt", notes[0][1])
+
+    def test_an_item_note_for_an_item_not_owned_is_noted(self):
+        notes = self.run_once("ghost_item")
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        self.assertIn("Ghost Item", notes[0][1])
+
+    def test_the_next_run_hears_why_the_last_was_refused(self):
+        self.config_update(min_gap_hours=0)
+        self.run_once("skip_quest")
+        self.mode("update")
+        self.write(level=23)
+        self.decide()
+        self.assertIn("was not published", self.prompt())
+        self.assertIn("Boar Trouble", self.prompt())
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        self.assertFalse(os.path.exists(os.path.join(self.cfg().state_dir, "last_check.json")),
+                         "cleared once published")
+
+    def test_out_of_date_characters_come_along(self):
+        self.plan({"Alt": {"headline": "Old.", "basedOn": {"zone": "Otherdale", "snapshot": "last week"}},
+                   "Fresh": {"headline": "New.", "basedOn": {"zone": "Otherdale", "snapshot": "today"}}})
+        self.run_once(others=[("Alt", "yesterday"), ("Fresh", "today")])
+        seen = self.saw()["characters"]
+        self.assertIn("Alt@Testrealm", seen, "its plan is older than its newest save")
+        self.assertNotIn("Fresh@Testrealm", seen, "its plan is up to date")
+        self.assertIn("Alt@Testrealm", self.prompt())
+        plan = self.read_plan()["characters"]
+        self.assertEqual(plan["Alt"]["basedOn"]["snapshot"], "yesterday")
+        self.assertIn("Alt Errand", plan["Alt"]["headline"])
+        self.assertTrue(self.store().runs()[-1]["ok"])
+
+    def test_out_of_date_characters_are_capped_per_run(self):
+        self.config_update(reconcile_max_characters=2)
+        self.plan({n: {"headline": "Old.", "basedOn": {"zone": "Otherdale", "snapshot": "2026-12-0%d" % i}}
+                   for i, n in enumerate(["Ann", "Bob", "Cid"], 1)})
+        notes = self.run_once(others=[("Ann", "2026-12-15"), ("Bob", "2026-12-15"), ("Cid", "2026-12-15")])
+        seen = set(self.saw()["characters"])
+        self.assertEqual(seen, {"Testchar@Testrealm", "Ann@Testrealm"}, "the oldest plan first")
+        self.assertIn("Bob", notes[0][1])
+        self.assertIn("Cid", notes[0][1])
+
+    def test_an_out_of_date_plan_alone_starts_no_run(self):
+        """Every save changes the save time; that alone is no reason to spend tokens (rule 12)."""
+        self.plan({"Testchar": {"headline": "Old.", "basedOn": {"zone": "Testvale", "snapshot": "last week"}}})
+        self.decide()
+        self.write(taken="later")
+        self.decide()
+        self.assertEqual(self.store().runs(), [])
 
     def config_update(self, **values):
         p = os.path.join(self.home, "config.json")
@@ -720,6 +889,11 @@ class Defaults(unittest.TestCase):
         self.assertGreaterEqual(core.DEFAULTS["max_runs_per_day"], 1)
         self.assertGreater(core.DEFAULTS["min_gap_hours"], 0)
         self.assertEqual(core.DEFAULTS["model"], "sonnet")
+
+    def test_a_full_update_fits_the_per_run_cap(self):
+        """Issue #67: a full reconciliation costs more than a partial update did ($0.40-0.61)."""
+        self.assertEqual(core.DEFAULTS["max_budget_usd_per_run"], 1.5)
+        self.assertEqual(core.DEFAULTS["reconcile_max_characters"], 2)
 
     def test_gap_in_plain_words(self):
         self.assertEqual(core.gap_text(5 / 60), "5 min")
