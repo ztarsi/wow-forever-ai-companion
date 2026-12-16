@@ -65,6 +65,8 @@ Current defaults are **50 updates/day and 5 minutes apart**, temporarily for tes
 
 When a limit is reached, changes wait for the next allowed time. Failed runs count toward the daily allowance and retain their pending changes.
 
+A run that leaves `plans.json` unchanged is not an update: nothing is published, the notification says "No update" with the AI's own reason, the run counts as failed in the report, and the changes stay queued. They are not sent again on their own; they go along with the next new change (or `python aic_auto.py force`).
+
 Settings, state and logs are stored outside the repository and game:
 
 - **Windows:** `%APPDATA%\AICompanion\auto`
@@ -102,7 +104,8 @@ On a subscription, Claude's dollar figure is an estimated usage value, not an ad
 - **Planning:** the selected adapter runs its CLI in the private companion folder with a compact change list. The prompt uses the shared gameplay rules in `companion/SKILL.md`; provider setup stays in each provider's own guide. The assistant updates only `plans.json`.
 - **Publishing:** Python validates the plan, checks that existing characters remain, generates into a staging folder with the installed add-on interface and existing data `.toc`, then installs and reads back the generated files byte-for-byte. Invalid plans or failed AI runs restore the previous plan and retain pending changes.
 - **Coordination:** `.automation-running` stays present through planning and publication so interactive companions can wait. The unattended run itself must not wait on its own marker.
-- **Permissions:** Codex uses `workspace-write` in the companion folder, with no game-directory write grant, no approval prompts, and terminal network access disabled. Its built-in search is enabled only for research-triggering changes. Claude retains its tool allowlist, including Python execution; that allowlist is not a strict filesystem sandbox.
+- **Reading the save:** the watcher reads the game's save with Python and `lupa`. The parts each change needs (for a level-up: the character, place, quests, talents and gear status; for a vendor visit: that vendor) go into the AI's instructions themselves, so it does not spend turns looking for them. Very large excerpts (over 40,000 characters) are left out. Everything else about the characters concerned is in `.automation-snapshot.json` beside the plan, for that run only, should the AI need more. The AI runs no programs. Any other file the run leaves in the companion folder is deleted afterwards (files that were there before stay).
+- **Permissions:** Codex uses `workspace-write` in the companion folder, with no game-directory write grant, no approval prompts, and terminal network access disabled. Its built-in search is enabled only for research-triggering changes. Claude may read files and edit only inside the companion folder; it gets no shell or Python, so it works the same on Windows without Git for Windows. That allowlist is not a strict filesystem sandbox.
 - **Logs:** run records and `last_result.txt` live in `logs/` beside `config.json`. They can contain private character information; keep them local.
 
 The provider tests use stand-in CLIs without calling an AI. Both OS scheduler paths and both provider adapters are exercised by the automation CI jobs. Live Codex/game validation still needs a local trial.
