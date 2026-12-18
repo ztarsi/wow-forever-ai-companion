@@ -83,6 +83,8 @@ Settings, state and logs are stored outside the repository and game:
 | `codex_model` | null | Codex model override; null uses the CLI/account default |
 | `claude_cmd`, `codex_cmd` | discovered | Provider executable as an argument list |
 | `max_turns_per_run` | 40 | Claude only: a run stops after this many turns, and a stopped run publishes nothing |
+| `quick_max_turns_per_run` | 15 | Claude only: the turn limit for a quick update |
+| `update_depth` | null | `full` or `quick` overrides the player's choice in the game's Settings window; null follows it |
 | `max_budget_usd_per_run` | null (off) | Claude only: a dollar cap, useful only when signed in with an API key |
 | `show_cost` | null | Show the pay-per-use dollar equivalent: null shows it only when `ANTHROPIC_API_KEY` is set |
 | `reconcile_max_characters` | 2 | Most characters brought fully up to date in one run; the rest follow in later runs |

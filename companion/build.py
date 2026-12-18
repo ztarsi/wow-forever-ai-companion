@@ -152,8 +152,9 @@ def build_char(key, store):
     out["buffs"] = [a.get("name") for a in lst((s.get("auras") or {}).get("buffs"))]
     out["recipesCaptured"] = sorted((store.get("recipes") or {}).keys())
     # which plan steps the snapshot can confirm on its own
-    active = {q["title"] for q in qs}
-    done_titles = {t for t, _ in (out["completed"] or {}).get("titles", [])} if out["completed"] else None
+    # quests by title and by quest ID, as done rules may name either (issue #67)
+    active = {q["title"] for q in qs} | {q.get("questID") for q in lst(s.get("quests")) if isinstance(q, dict) and q.get("questID") is not None}
+    done_titles = ({t for t, _ in out["completed"].get("titles", [])} | {q.get("id") for q in lst(cq.get("quests")) if isinstance(q, dict) and q.get("id") is not None}) if out["completed"] else None
     equipped = {e["name"]: e for e in eq}
     in_bags = {i["name"] for i in out["items"]}
     skills = {p["name"]: p for p in profs}
