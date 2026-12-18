@@ -50,6 +50,13 @@ else:
             entry["next"] = [dict(step, done={"questDone": "Old Errand"})]
         elif mode == "pickup":
             entry["next"] = [dict(step, done={"all": [{"level": 1}, {"questDone": "Wolf Hunt"}]})]
+        elif mode == "step":
+            wanted = json.load(open(os.path.join(home, "claude_step.json")))
+            loc = snap.get("location") or {}
+            for w in wanted:
+                if w.get("where") == "HERE":
+                    w["where"] = {"zone": loc.get("zone"), "x": loc.get("x"), "y": loc.get("y"), "label": "Here"}
+            entry["next"] = [dict(step, id="s-%d" % (n + 1), **w) for n, w in enumerate(wanted)]
         elif mode == "ghost_item":
             entry["items"] = {"Ghost Item": {"action": "carry", "tip": "Keep it."}}
         elif mode == "wanted_item":
@@ -73,13 +80,15 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "nu
 
 def snapshot_lua(level=21, zone="Testvale", quests=(("101", "Boar Trouble", False),), talent=0,
                  bank="2026-11-01 10:00:00", free=10, questions=(), goals=None, taken="now",
-                 completed=None, others=(), depth=None, later=()):
+                 completed=None, others=(), depth=None, later=(), pos=None):
     """completed: titles of finished quests (None: not captured). others: (name, takenAtText) of
     more characters on the realm, each with a small snapshot of its own (issue #67). depth: the
     player's update depth setting ("full" or "quick"), None for not set. later: IDs of steps the
-    player put off with Do later."""
-    q = ", ".join('{ questID = %s, title = "%s", complete = %s }' % (i, t, "true" if r else "false")
-                  for i, t, r in quests)
+    player put off with Do later. quests: (questID, title, ready to hand in[, objective text]).
+    pos: the player's (x, y) on the map, 0 to 100."""
+    q = ", ".join('{ questID = %s, title = "%s", complete = %s, readyForTurnIn = %s%s }' % (
+        x[0], x[1], "true" if x[2] else "false", "true" if x[2] else "false",
+        ', objectiveText = "%s"' % x[3] if len(x) > 3 else "") for x in quests)
     asks = ", ".join('{ character = "Testchar@Testrealm", text = "%s" }' % t for t in questions)
     done = "" if completed is None else "\n      completedQuests = { count = %d, quests = { %s } }," % (
         len(completed), ", ".join('{ id = %d, title = "%s" }' % (900 + n, t) for n, t in enumerate(completed)))
@@ -97,7 +106,7 @@ def snapshot_lua(level=21, zone="Testvale", quests=(("101", "Boar Trouble", Fals
     snapshot = {
       takenAtText = "%s",%s
       character = { name = "Testchar", level = %d, unspentTalentPoints = %d },
-      location = { zone = "%s" },
+      location = { zone = "%s"%s },
       quests = { %s },
       bags = { { bag = 0, free = %d, slots = 16 } },
       equipment = { { slotName = "Chest", name = "Worn Vest", durability = 50, durabilityMax = 50 } },
@@ -105,7 +114,8 @@ def snapshot_lua(level=21, zone="Testvale", quests=(("101", "Boar Trouble", Fals
     },
   } },
 }
-""" % (setting, asks, more, bank, goals_lua(goals), put_off, taken, done, level, talent, zone, q, free)
+""" % (setting, asks, more, bank, goals_lua(goals), put_off, taken, done, level, talent, zone,
+       "" if pos is None else ", x = %s, y = %s" % pos, q, free)
 
 
 def goals_lua(goals):
@@ -601,6 +611,79 @@ class Reconciliation(AutoTest):
         core.decide(self.cfg(), "now", notify=lambda *a: None, out=lambda *a: None)
         self.assertTrue(self.store().runs()[-1]["ok"])
         self.assertIn("s-1", [s["id"] for s in self.read_plan()["characters"]["Testchar"]["next"]])
+
+    # A real run told the player to "talk to the quest giver" for a delivery quest already in the
+    # log and ready to hand in, at the player's own position (issue #67, 18 Dec).
+    DELIVERY = (("102", "Into the Hills", True, "Travel to Bram on the border."),)
+
+    def run_with_steps(self, steps, **snapshot):
+        with open(os.path.join(self.home, "claude_step.json"), "w") as f:
+            json.dump(steps, f)
+        return self.run_once("step", **snapshot)
+
+    def test_the_prompt_lists_each_quest_with_its_state(self):
+        self.run_with_steps([{"title": "Hand in Into the Hills to Bram"}], quests=self.DELIVERY + (
+            ("103", "Wolf Hunt", False, "Kill 8 wolves."),), completed=["Into the Hills", "Old Errand"])
+        prompt = self.prompt()
+        self.assertIn('Quest 102 "Into the Hills": in your log, ready to hand in. Objective: Travel to Bram on the border.',
+                      prompt)
+        self.assertIn('Quest 103 "Wolf Hunt": in your log, not finished. Objective: Kill 8 wolves.', prompt)
+        self.assertIn('quest 900 with the same title is already done', prompt, "same titles told apart by quest ID")
+        self.assertNotIn("Old Errand", prompt.split("Do this:")[1].split("Treat snapshots")[0],
+                         "only finished quests that share a title with one in the log")
+        self.assertIn("never a step to pick it up", prompt)
+        self.assertIn("the step is the hand-in", prompt)
+        self.assertIn("the player's own position", prompt)
+
+    def test_a_step_to_pick_up_a_quest_already_in_the_log_is_refused(self):
+        notes = self.run_with_steps([
+            {"title": "Into the Hills is a level 27 quest from here",
+             "detail": "No objective in your log yet, so talk to the quest giver and read what it asks.",
+             "done": {"questDone": "Into the Hills"}},
+            {"title": "Hand in Into the Hills to Bram", "done": {"questDone": "Into the Hills"}}],
+            quests=self.DELIVERY, completed=["Into the Hills"])
+        self.assert_refused(notes, "Into the Hills", "already in the quest log")
+
+    def test_a_quest_ready_to_hand_in_needs_a_hand_in_step(self):
+        notes = self.run_with_steps([{"title": "Into the Hills: look around", "done": {"questDone": "Into the Hills"}}],
+                                    quests=self.DELIVERY)
+        self.assert_refused(notes, "Into the Hills", "ready to hand in")
+
+    def test_a_hand_in_step_for_a_ready_quest_is_published(self):
+        notes = self.run_with_steps([{"title": "Hand in Into the Hills to Bram, Hillside 30.1, 40.2",
+                                      "done": {"questDone": "Into the Hills"}}],
+                                    quests=self.DELIVERY, completed=["Into the Hills"])
+        self.assertTrue(self.store().runs()[-1]["ok"], notes)
+        self.assertNotIn("Check:", notes[0][1])
+
+    def test_picking_up_another_quest_beside_one_in_the_log_is_fine(self):
+        notes = self.run_with_steps([{"title": "Hand in Into the Hills, then pick up Wolf Hunt from Bram",
+                                      "done": {"questDone": "Into the Hills"}}], quests=self.DELIVERY)
+        self.assertTrue(self.store().runs()[-1]["ok"], notes)
+
+    def test_a_quest_step_at_the_players_own_position_is_noted(self):
+        notes = self.run_with_steps([{"title": "Hand in Into the Hills to Bram", "where": "HERE",
+                                      "done": {"questDone": "Into the Hills"}}],
+                                    quests=self.DELIVERY, pos=(41.2, 60.5))
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        self.assertIn("Check:", notes[0][1])
+        self.assertIn("your own position", notes[0][1])
+
+    def test_a_done_rule_may_name_the_quest_id(self):
+        """Two quests of a chain can share a title; the ID tells them apart."""
+        notes = self.run_with_steps([{"title": "Hand in Into the Hills to Bram", "done": {"questDone": 102}}],
+                                    quests=self.DELIVERY, completed=["Into the Hills"])
+        self.assertTrue(self.store().runs()[-1]["ok"], notes)
+        self.assertEqual(self.read_plan()["characters"]["Testchar"]["next"][0]["done"], {"questDone": 102})
+        self.assertNotIn("Check:", notes[0][1])
+
+    def test_a_step_for_a_finished_quest_id_is_removed(self):
+        notes = self.run_with_steps([{"title": "Hand in the first part", "done": {"questDone": 900}},
+                                     {"title": "Hand in Into the Hills to Bram", "done": {"questDone": 102}}],
+                                    quests=self.DELIVERY, completed=["Into the Hills"])
+        self.assertTrue(self.store().runs()[-1]["ok"], notes)
+        self.assertEqual([s["id"] for s in self.read_plan()["characters"]["Testchar"]["next"]], ["s-2"])
+        self.assertIn("Tidied: 1 old quest step", notes[0][1])
 
     def test_the_next_run_hears_why_the_last_was_refused(self):
         self.config_update(min_gap_hours=0)

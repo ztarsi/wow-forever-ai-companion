@@ -4,7 +4,7 @@ The scheduler (a macOS launch agent or a Windows scheduled task) only starts thi
 here costs AI tokens until a run is both worth it (a change that should change the advice) and
 allowed (the daily budget). See README.md in this folder.
 """
-import datetime, glob, json, os, subprocess, sys, time, tempfile
+import datetime, glob, json, os, re, subprocess, sys, time, tempfile
 import providers
 
 TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the companion/ folder
@@ -335,6 +335,38 @@ def choose_characters(cfg, chars, pending, plan):
     return chosen + stale[:room], stale[room:]
 
 
+def quest_facts(snap):
+    """One line per quest in the log: its ID, title, state and objective, and any finished quest
+    with the same title told apart by ID (issue #67, 18 Dec)."""
+    cq = snap.get("completedQuests") if isinstance(snap.get("completedQuests"), dict) else {}
+    lines = []
+    for q in lst(snap.get("quests")):
+        if not isinstance(q, dict) or not isinstance(q.get("title"), str):
+            continue
+        if q.get("failed"):
+            state = "failed"
+        elif q.get("readyForTurnIn") is True:
+            state = "ready to hand in"
+        elif q.get("complete") is True:
+            state = "objectives done, to deliver or hand in"
+        else:
+            state = "not finished"
+        goal = q.get("objectiveText") if isinstance(q.get("objectiveText"), str) else ""
+        if not goal.strip():
+            goal = "; ".join(str(o.get("text")) for o in lst(q.get("objectives")) if isinstance(o, dict) and o.get("text"))
+        line = 'Quest %s "%s": in your log, %s.' % (quest_id(q) if quest_id(q) is not None else "(no ID)", q["title"], state)
+        if goal.strip():
+            line += " Objective: %s" % " ".join(goal.split())
+            line += "" if line.endswith((".", "!", "?")) else "."
+        same = sorted(quest_id(d) for d in lst(cq.get("quests")) if isinstance(d, dict) and quest_id(d) is not None
+                      and quest_id(d) != quest_id(q) and norm(d.get("title") or "") == norm(q["title"]))
+        if same:
+            line += " (%s with the same title %s already done.)" % (
+                ", ".join("quest %d" % i for i in same), "is" if len(same) == 1 else "are")
+        lines.append(line)
+    return lines
+
+
 def read_save_for(cfg, pending, plan=None):
     """The characters this run brings up to date, as plain JSON data, and the excerpt of them for
     the prompt: the whole character plan's parts, plus what each pending change needs. In a quick
@@ -352,7 +384,7 @@ def read_save_for(cfg, pending, plan=None):
     chars = plain({k: chars[k] for k in chosen})
     questions = plain([q for q in lst(db.get("questions")) if isinstance(q, dict) and q.get("character") in chars])
     full = {"characters": chars, "questions": questions}
-    excerpt, targets, covered = {}, [], {}
+    excerpt, targets, covered, facts = {}, [], {}, {}
     for key, store in chars.items():
         kinds = {c["kind"] for c in pending if c.get("character") in (key, None)}
         entry = plans.get(key.split("@")[0])
@@ -375,10 +407,14 @@ def read_save_for(cfg, pending, plan=None):
                     value = brief_items(value)
                 (part.setdefault("snapshot", {}) if where else part)[name] = value
         excerpt[key] = part
+        if areas is None or "quests" in areas:
+            lines = quest_facts(store.get("snapshot") or {})
+            if lines:
+                facts[key] = lines
     if any(c["kind"] == "question" for c in pending) and questions:
         excerpt["questions"] = questions
     return {"full": full, "excerpt": excerpt, "chosen": chosen, "left": left, "targets": targets,
-            "covered": covered, "depth": "quick" if any(a is not None for a in covered.values()) else "full"}
+            "covered": covered, "quests": facts, "depth": "quick" if any(a is not None for a in covered.values()) else "full"}
 
 
 def write_extract(cfg, pending, plan=None):
@@ -407,10 +443,40 @@ def plan_text(v):
     return str(v) if v is not None else ""
 
 
+def quest_key(q):
+    """A done rule's quest: a quest ID (a number) as it is, a title compared loosely; None for neither."""
+    if isinstance(q, bool):
+        return None
+    if isinstance(q, int):
+        return q
+    return norm(q) if isinstance(q, str) else None
+
+
+def quest_id(q):
+    """A quest's ID from the save as a number, or None."""
+    v = q.get("questID", q.get("id")) if isinstance(q, dict) else None
+    try:
+        return int(v) if v is not None and not isinstance(v, bool) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def quest_keys(quests):
+    """The titles (compared loosely) and IDs of a list of quests from the save."""
+    keys = set()
+    for q in lst(quests):
+        if isinstance(q, dict):
+            if isinstance(q.get("title"), str):
+                keys.add(norm(q["title"]))
+            if quest_id(q) is not None:
+                keys.add(quest_id(q))
+    return keys
+
+
 def quest_rules(v):
-    """The quest titles the plan's done rules wait for, nested "all" rules included."""
+    """The quests (titles or IDs) the plan's done rules wait for, nested "all" rules included."""
     if isinstance(v, dict):
-        if isinstance(v.get("questDone"), str):
+        if quest_key(v.get("questDone")) is not None:
             yield v["questDone"]
         for x in v.values():
             yield from quest_rules(x)
@@ -427,6 +493,65 @@ def owned_items(store):
         if isinstance(b, dict):
             names += [i.get("name") for i in lst(b.get("items")) if isinstance(i, dict)]
     return {norm(n) for n in names if n}
+
+
+# Wording that says to go and get a quest, and wording that says to hand one in (issue #67, 18 Dec).
+PICK_UP = re.compile(r"\b(pick (it |them )?up|pickup|get the quest|accept|quest giver|in your log yet|"
+                     r"start the quest|take the quest|not in your log)\b")
+HAND_IN = re.compile(r"\b(hand (it |them )?in|hand-in|turn (it |them )?in|turn-in|deliver|return to|report to|"
+                     r"finish|complete|reward|travel to)")
+
+
+def plan_steps(p):
+    """Every step of a character's plan: Do next, then each questing group's steps."""
+    steps = [s for s in lst(p.get("next")) if isinstance(s, dict)]
+    for g in lst(p.get("questing")):
+        if isinstance(g, dict):
+            steps += [s for s in lst(g.get("steps")) if isinstance(s, dict)]
+    return steps
+
+
+def check_quest_steps(name, p, snap):
+    """Steps that contradict the quest log (issue #67, 18 Dec): a step to pick up a quest already in
+    the log is a problem, as is a quest ready to hand in that no step hands in; a step placed exactly
+    where the player stands is a note, as its quest giver or objective may well be there."""
+    problems, notes = [], []
+    quests = [q for q in lst(snap.get("quests")) if isinstance(q, dict) and isinstance(q.get("title"), str)]
+    steps = plan_steps(p)
+
+    def about(step, q):
+        waits = quest_only(step.get("done"))
+        if waits:
+            return any(quest_key(t) in (norm(q["title"]), quest_id(q)) for t in waits)
+        return norm(q["title"]) in norm(step.get("title") or "")
+
+    def words(step):
+        return norm("%s %s" % (step.get("title") or "", step.get("detail") or ""))
+
+    for q in quests:
+        for step in steps:
+            text = words(step)
+            if about(step, q) and PICK_UP.search(text) and not HAND_IN.search(text):
+                problems.append('%s: step "%s" says to pick up "%s", which is already in the quest log'
+                                % (name, step.get("title"), q["title"]))
+        ready = (q.get("readyForTurnIn") is True or q.get("complete") is True) and not q.get("failed")
+        if ready and not any(HAND_IN.search(words(s)) and (about(s, q) or norm(q["title"]) in words(s))
+                             for s in steps):
+            problems.append('%s: "%s" is ready to hand in, but no step says to hand it in' % (name, q["title"]))
+    loc = snap.get("location") if isinstance(snap.get("location"), dict) else {}
+    try:
+        here = (norm(loc["zone"]), float(loc["x"]), float(loc["y"]))
+    except (KeyError, TypeError, ValueError):
+        here = None
+    for step in steps if here else ():
+        w = step.get("where")
+        try:
+            there = (norm(w["zone"]), float(w["x"]), float(w["y"])) if isinstance(w, dict) else None
+        except (KeyError, TypeError, ValueError):
+            there = None
+        if there and there[0] == here[0] and abs(there[1] - here[1]) <= 0.3 and abs(there[2] - here[2]) <= 0.3:
+            notes.append('%s: step "%s" is placed at your own position' % (name, step.get("title")))
+    return problems, notes
 
 
 def check_plan(plan, full, chosen, covered=None):
@@ -455,15 +580,21 @@ def check_plan(plan, full, chosen, covered=None):
         if missing:
             problems.append("%s: active quest(s) named nowhere in the plan: %s" % (name, ", ".join(missing)))
         cq = snap.get("completedQuests")
-        done = ({norm(q["title"]) for q in lst(cq.get("quests")) if isinstance(q, dict) and isinstance(q.get("title"), str)}
-                if isinstance(cq, dict) else None)
-        for t in sorted(set(quest_rules(p)) if areas is None or "quests" in areas else ()):
-            if norm(t) in active:
+        done = quest_keys(cq.get("quests")) if isinstance(cq, dict) else None
+        in_log = quest_keys(snap.get("quests"))
+        quests_checked = areas is None or "quests" in areas
+        for t in sorted(set(quest_rules(p)) if quests_checked else (), key=str):
+            what = "quest %d" % t if isinstance(t, int) else '"%s"' % t
+            if quest_key(t) in in_log:
                 continue
-            if done is not None and norm(t) in done:
-                problems.append('%s: a step waits for "%s", which is already done' % (name, t))
+            if done is not None and quest_key(t) in done:
+                problems.append("%s: a step waits for %s, which is already done" % (name, what))
             else:
-                notes.append('%s: a step waits for "%s", not in the quest log' % (name, t))
+                notes.append("%s: a step waits for %s, not in the quest log" % (name, what))
+        if quests_checked:
+            p_, n_ = check_quest_steps(name, p, snap)
+            problems += p_
+            notes += n_
         owned = owned_items(store)
         for item in sorted(p["items"]) if isinstance(p.get("items"), dict) else []:
             if norm(item) not in owned:
@@ -472,8 +603,8 @@ def check_plan(plan, full, chosen, covered=None):
 
 
 def quest_only(rule):
-    """The quest titles a done rule waits for when it waits for nothing else, else None."""
-    if isinstance(rule, dict) and set(rule) == {"questDone"} and isinstance(rule["questDone"], str):
+    """The quests (titles or IDs) a done rule waits for when it waits for nothing else, else None."""
+    if isinstance(rule, dict) and set(rule) == {"questDone"} and quest_key(rule["questDone"]) is not None:
         return [rule["questDone"]]
     if isinstance(rule, dict) and set(rule) == {"all"} and isinstance(rule["all"], list) and rule["all"]:
         titles = [quest_only(r) for r in rule["all"]]
@@ -492,10 +623,9 @@ def tidy_plan(plan, full, chosen, pending):
         p = (plan.get("characters") or {}).get(key.split("@")[0])
         if not isinstance(p, dict):
             continue
-        active = {norm(q.get("title")) for q in lst(snap.get("quests")) if isinstance(q, dict) and q.get("title")}
+        active = quest_keys(snap.get("quests"))
         cq = snap.get("completedQuests")
-        over = {norm(q.get("title")) for q in lst(cq.get("quests")) if isinstance(q, dict) and q.get("title")} \
-            if isinstance(cq, dict) else set()
+        over = quest_keys(cq.get("quests")) if isinstance(cq, dict) else set()
         over |= {norm(c["quest"]) for c in pending if c.get("character") == key and c.get("quest")}
         later = set(store.get("later") or {}) if isinstance(store.get("later"), dict) else set()
 
@@ -503,7 +633,7 @@ def tidy_plan(plan, full, chosen, pending):
             titles = quest_only(step.get("done")) if isinstance(step, dict) else None
             if not titles or step.get("id") in later:
                 return True
-            if all(norm(t) in over and norm(t) not in active for t in titles):
+            if all(quest_key(t) in over and quest_key(t) not in active for t in titles):
                 count["steps"] += 1
                 return False
             return True
@@ -742,7 +872,7 @@ rule_path = providers.rule_path
 shell_path = providers.shell_path
 
 
-def prompt_for(cfg, pending, excerpt=None, targets=None, last_check=None, covered=None):
+def prompt_for(cfg, pending, excerpt=None, targets=None, last_check=None, covered=None, quests=None):
     kinds = {c["kind"] for c in pending}
     web = sorted(kinds & set(cfg["web_research_on"]))
     tags = ("Tag a fact `game` only when the save shows it; a fact you did not look up and cannot see in "
@@ -762,6 +892,14 @@ def prompt_for(cfg, pending, excerpt=None, targets=None, last_check=None, covere
     if last_check:
         who += ("   The last automatic update was not published because: %s. Fix these too.\n"
                 % "; ".join(last_check))
+    if quests:
+        who += ("   The quests in each character's log, from the save. A quest in the log is never a step to pick it up;\n"
+                "   when it is ready to hand in, the step is the hand-in. Tell quests with the same title apart by\n"
+                "   quest ID, and give the ID in a done rule: {\"questDone\": 123}. Use the player's own position as a\n"
+                "   step's place only when its quest giver or objective is there. The watcher refuses a plan that\n"
+                "   says to pick up a quest already in the log, or has no hand-in step for a quest ready to hand in.\n")
+        for key, lines in quests.items():
+            who += "".join("   - %s: %s\n" % (key.split("@")[0], line) for line in lines)
     tidy = ("   The watcher itself removes steps that wait only for quests the player finished or dropped, and\n"
             "   item notes for items the player no longer carries.\n")
     quick = covered and any(a is not None for a in covered.values())
@@ -815,7 +953,7 @@ Finish with two to four plain sentences describing the plan changes. Do not clai
 def run_ai(cfg, store, pending, save=None):
     save = save or {}
     prompt, web = prompt_for(cfg, pending, save.get("excerpt"), save.get("targets"), store.load("last_check.json", None),
-                             save.get("covered"))
+                             save.get("covered"), save.get("quests"))
     depth = save.get("depth") or "full"
     limit = cfg.get("max_turns_per_run")
     if depth == "quick" and cfg.get("quick_max_turns_per_run"):
@@ -1104,7 +1242,7 @@ def decide(cfg, mode, notify=None, out=print):
             save = {}
         out("\n--- prompt that would be sent ---\n" + prompt_for(
             cfg, pending, save.get("excerpt"), save.get("targets"), store.load("last_check.json", None),
-            save.get("covered"))[0])
+            save.get("covered"), save.get("quests"))[0])
         return
     if block:
         return store.log("AI run deferred: %s" % block)

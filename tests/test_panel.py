@@ -93,6 +93,33 @@ class Content(PanelTest):
         # open steps first in doing order, then the finished ones; numbers kept
         self.assertEqual([l["number"] for l in self.step_lines(g)], [1, 2, 4, 6, 7, 9, 10, 3, 5, 8])
 
+    QUEST_IDS = [  # two quests of a chain can share a title; the quest ID tells them apart (issue #67)
+        {"id": "i-active", "title": "Hand in Boar Trouble", "tag": "game", "done": {"questDone": 501}},
+        {"id": "i-done", "title": "Second Steps", "tag": "game", "done": {"questDone": 101}},
+        {"id": "i-untitled", "title": "A quest with no title yet", "tag": "game", "done": {"questDone": 102}},
+        {"id": "i-never", "title": "A quest not done", "tag": "game", "done": {"questDone": 777}},
+    ]
+
+    def test_a_done_rule_may_name_the_quest_id(self):
+        plan = {"roster": ["Testchar"], "sources": {}, "characters": {"Testchar": {"headline": "Plan.", "next": self.QUEST_IDS}}}
+        g = self.game(data_source=data_file(plan))
+        g.slash("/aic save")
+        self.assertEqual({k: v["done"] for k, v in self.steps(g).items()},
+                         {"i-active": False, "i-done": True, "i-untitled": True, "i-never": False})
+        d = tempfile.mkdtemp()
+        sv, plans, out = (os.path.join(d, n) for n in ("AICompanion.lua", "plans.json", "index.html"))
+        with open(sv, "w", encoding="utf-8") as fh:
+            fh.write(g.saved["AICompanionDB"])
+        with open(plans, "w", encoding="utf-8") as fh:
+            json.dump(plan, fh)
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "companion/build.py"), sv, plans,
+                            os.path.join(ROOT, "companion/template.html"), out], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        page = open(out, encoding="utf-8").read()
+        data = json.loads(page.split("const DATA = ", 1)[1].split(";\n", 1)[0])
+        self.assertEqual({s["id"]: s["auto"] for s in data["chars"][0]["plan"]["next"]},
+                         {"i-active": False, "i-done": True, "i-untitled": True, "i-never": False})
+
     def test_cautions_in_plain_words(self):
         g = self.game(data_source=data_file())
         st = self.steps(g)

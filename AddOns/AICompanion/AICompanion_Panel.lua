@@ -70,13 +70,20 @@ function Panel.facts(store)
             end
         end
     end
+    -- quests by title and by quest ID (a number), as done rules may name either (issue #67)
     for _, q in ipairs(list(s.quests)) do
-        if type(q) == "table" and q.title then f.active[q.title] = true end
+        if type(q) == "table" then
+            if q.title then f.active[q.title] = true end
+            if tonumber(q.questID) then f.active[tonumber(q.questID)] = true end
+        end
     end
     if type(s.completedQuests) == "table" then
         f.completed = {}
         for _, q in ipairs(list(s.completedQuests.quests)) do
-            if type(q) == "table" and q.title then f.completed[q.title] = true end
+            if type(q) == "table" then
+                if q.title then f.completed[q.title] = true end
+                if tonumber(q.id) then f.completed[tonumber(q.id)] = true end
+            end
         end
     end
     for _, p in ipairs(list(type(s.skills) == "table" and s.skills.professions)) do
