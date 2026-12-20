@@ -71,6 +71,29 @@ def sweep_items():
         for amount in (72, 99999):
             out.append(item("Abcdefghijklmnopqrstuvwxyz Plain %s %d" % (kind, amount), type="Consumable",
                             subType="Food & Drink", tooltip=["Use: Restores %d %s over 30 sec." % (amount, word)]))
+    long = "Abcdefghijklmnopqrstuvwxyz"   # issue #71: potions, bandages, imbues, elixirs, ammo, tools, quest items
+    for amount in (88, 99999):
+        out.append(item("%s Potion %d" % (long, amount), type="Consumable", subType="Potions", requiredLevel=55,
+                        tooltip=["Use: Restores %d to %d health." % (amount, amount)]))
+        out.append(item("%s Mana Potion %d" % (long, amount), type="Consumable", subType="Potions",
+                        tooltip=["Use: Restores %d to %d mana." % (amount, amount)]))
+        out.append(item("%s Bandage %d" % (long, amount), type="Consumable", subType="Bandages",
+                        tooltip=["Use: Heals %d damage over 8 sec." % amount, "Requires First Aid (300)"]))
+    for weapon in ("dagger", "sword", "mace", "axe", "staff", "polearm"):
+        out.append(item("Scroll of Imbue %s %s" % (long, weapon), type="Consumable", subType="Scrolls",
+                        tooltip=["Use: Imbues a %s with frost for 30 min." % weapon]))
+    for stat in ("Strength", "Agility", "Attack Power", "Intellect", "Spirit", "Stamina", "Armor"):
+        out.append(item("Elixir of %s %s" % (long, stat), type="Consumable", subType="Elixirs", itemLevel=55,
+                        tooltip=["Use: Increases your %s by 25 for 1 hour." % stat]))
+    for kind, dps in (("Arrow", 2), ("Arrow", 20.5), ("Bullet", 2), ("Bullet", 20.5)):
+        out.append(item("%s %s %s" % (long, kind, dps), count=1000, type="Projectile", subType=kind,
+                        requiredLevel=55, tooltip=["Adds %s damage per second" % dps]))
+    for tool in ("Mining Pick", "Skinning Knife", "Blacksmith Hammer", "Arclight Spanner", "Gyromatic Micro-Adjustor"):
+        out.append(item(tool, type="Weapon", subType="Miscellaneous", equipSlot="INVTYPE_WEAPONMAINHAND"))
+    out.append(item("%s Quest Thing" % long, type="Quest", tooltip=["Quest Item"]))
+    out.append(item("%s Quiver" % long, type="Quiver", subType="Quiver", equipSlot="INVTYPE_BAG", tooltip=["18 Slot Quiver"]))
+    out.append(item("%s Vest" % long, quality=2, type="Armor", subType="Cloth", equipSlot="INVTYPE_CHEST", itemLevel=60,
+                    tooltip=["99 Armor", "Equip: Increases damage done by Holy spells and effects by up to 70."]))
     out.append(item("Big Bag", type="Container", subType="Bag", equipSlot="INVTYPE_BAG", tooltip=["18 Slot Bag"]))
     out.append(item("Small Bag", type="Container", subType="Bag", equipSlot="INVTYPE_BAG", tooltip=["4 Slot Bag"]))
     out.append(item("Fishing Pole", type="Weapon", subType="Fishing Pole", equipSlot="INVTYPE_2HWEAPON"))
@@ -85,7 +108,8 @@ def db_for(cls, profs, level, worn=True):
         equipment = [
             {"equipSlot": "INVTYPE_HEAD", "itemLevel": 5, "quality": 1, "tooltip": ["1 Armor"]},
             {"equipSlot": "INVTYPE_HAND", "itemLevel": 5, "quality": 1, "tooltip": ["1 Armor", "+1 Stamina"]},
-            {"equipSlot": "INVTYPE_WEAPON", "tooltip": ["(1.5 damage per second)"]},
+            {"equipSlot": "INVTYPE_WEAPON", "type": "Weapon", "subType": "Staves", "tooltip": ["(1.5 damage per second)"]},
+            {"equipSlot": "INVTYPE_RANGED", "type": "Weapon", "subType": "Bows", "tooltip": ["(1.5 damage per second)"]},
         ]
     bags = [{"bag": 0, "slots": 16, "free": 2, "items": sweep_items()},
             {"bag": 1, "slots": 6, "free": 0, "items": []}]
@@ -96,7 +120,10 @@ def db_for(cls, profs, level, worn=True):
                                                          "healthMax": 99999, "powerMax": 99999,
                                                          "powerType": [0, "MANA"]},
                           "skills": {"professions": [{"name": p, "rank": 1, "max": 75} for p in profs]},
-                          "skillsModern": {"allSkills": skills}, "equipment": equipment, "bags": bags}},
+                          "skillsModern": {"allSkills": skills}, "equipment": equipment, "bags": bags,
+                          "quests": [{"title": "Abcdefghijklmnopqrstuvwxyz Abcdefghijklmnopqrstuvwxyz",
+                                      "objectives": [{"text": "Abcdefghijklmnopqrstuvwxyz Quest Thing: 1/8"}]},
+                                     {"title": "Short", "objectiveText": "Bring the Quest Thing."}]}},
         alt: {"snapshot": {"character": {"name": "Bcdefghijklm"},
                            "skills": {"professions": [{"name": "Leatherworking"}, {"name": "Blacksmithing"}]}}},
     }}, me
@@ -390,3 +417,370 @@ class GearStatus(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+ME = LONGEST_NAME + "@Realm"
+
+
+def character(cls, level, profs=None, weapons=("Staves",), armor=("Cloth",), equipment=(), quests=None,
+              recipes=None, bags=(), **extra):
+    """One character's saved data, with an alt who is a Tailor and a Leatherworker."""
+    skills = [{"name": a, "skillLineCategoryID": 8} for a in armor]
+    skills += [{"name": w, "skillLineCategoryID": 6} for w in weapons]
+    c = dict({"name": LONGEST_NAME, "classFile": cls, "class": cls.title(), "level": level}, **extra)
+    snap = {"takenAt": 1, "character": c,
+            "skills": {"professions": [{"name": p, "rank": r, "max": 300} for p, r in (profs or {}).items()]},
+            "skillsModern": {"allSkills": skills}, "equipment": list(equipment),
+            "bags": [{"bag": 0, "slots": 16, "free": 8, "items": list(bags)}]}
+    if quests is not None:
+        snap["quests"] = quests
+    store = {"snapshot": snap}
+    if recipes is not None:
+        store["recipes"] = {p: {"recipes": [{"name": n, "learned": True} for n in names]} for p, names in recipes.items()}
+    alt = {"snapshot": {"character": {"name": "Bcdefghijklm"},
+                        "skills": {"professions": [{"name": "Tailoring"}, {"name": "Leatherworking"}]}}}
+    return {"characters": {ME: store, "Bcdefghijklm@Realm": alt}}
+
+
+def advice(db):
+    lua = rules()
+    out = to_py(lua.globals().AICompanionRules.adviseAll(lua.table_from(db, recursive=True), ME)[0]) or {}
+    return {k: (tuple(v) if isinstance(v, list) else (v[1], v[2], v[3])) for k, v in out.items()}
+
+
+def one(cls, level, it, **kw):
+    return advice(character(cls, level, bags=[it], **kw)).get(it["name"])
+
+
+SOLD = ("sell", "auction")
+
+
+def potion(name, text, **kw):
+    return item(name, type="Consumable", subType="Potions", tooltip=[text], **kw)
+
+
+def scroll(name, text, sub="Scrolls", **kw):
+    return item(name, type="Consumable", subType=sub, tooltip=[text], **kw)
+
+
+STAFF = {"equipSlot": "INVTYPE_2HWEAPON", "type": "Weapon", "subType": "Staves", "tooltip": ["(5.0 damage per second)"]}
+GUN = {"equipSlot": "INVTYPE_RANGEDRIGHT", "type": "Weapon", "subType": "Guns", "tooltip": ["(9.0 damage per second)"]}
+BOW = {"equipSlot": "INVTYPE_RANGED", "type": "Weapon", "subType": "Bows", "tooltip": ["(9.0 damage per second)"]}
+
+
+class Potions(unittest.TestCase):
+    """Issue #71, finding 1: a potion is kept only if it restores enough for the character."""
+
+    MINOR = "Use: Restores 88 to 112 health."
+
+    def test_weak_healing_potion_is_sold(self):
+        a = one("HUNTER", 29, potion("Minor Healing Potion", self.MINOR), healthMax=827)
+        self.assertEqual(a[:2], ("sell", "Too weak: 112 of your 827 health."))
+
+    def test_strong_enough_potion_is_kept(self):
+        a = one("HUNTER", 29, potion("Healing Potion", "Use: Restores 455 to 585 health."), healthMax=827)
+        self.assertEqual(a[:2], ("carry", "Emergency use; put it on a bar."))
+
+    def test_mana_potion_for_a_warrior_is_sold(self):
+        a = one("WARRIOR", 29, potion("Mana Potion", "Use: Restores 455 to 585 mana."), healthMax=827)
+        self.assertEqual(a[:2], ("sell", "Mana potion; your class has no mana."))
+
+    def test_mana_potion_without_known_mana_gets_no_advice(self):
+        self.assertIsNone(one("MAGE", 29, potion("Mana Potion", "Use: Restores 455 to 585 mana.")))
+
+    def test_potion_without_known_health_gets_no_advice(self):
+        self.assertIsNone(one("HUNTER", 29, potion("Minor Healing Potion", self.MINOR)))
+
+    def test_potion_above_the_character_level_goes_to_the_bank(self):
+        a = one("HUNTER", 20, potion("Superior Healing Potion", "Use: Restores 700 to 900 health.", requiredLevel=35),
+                healthMax=827)
+        self.assertEqual(a[:2], ("bank", "Use at level 35; you are level 20."))
+
+
+class ElixirsAndScrolls(unittest.TestCase):
+    """Issue #71, finding 2: imbues only for the weapon they name, stats only for a class that uses them."""
+
+    CHILLKNIFE = "Use: Imbues a dagger with frost for 30 min."
+    SPARK = "Use: Imbues a sword with lightning for 30 min."
+
+    def test_dagger_imbue_for_a_staff_user_without_dagger_skill_is_sold(self):
+        a = one("MAGE", 16, scroll("Scroll of Imbue Chillknife", self.CHILLKNIFE), equipment=[STAFF])
+        self.assertEqual(a[:2], ("sell", "For a dagger; you can't use one."))
+
+    def test_sword_imbue_with_skill_but_no_sword_goes_to_the_bank(self):
+        a = one("MAGE", 16, scroll("Scroll of Imbue Spark", self.SPARK), weapons=("Staves", "One-Handed Swords"),
+                equipment=[STAFF])
+        self.assertEqual(a[:2], ("bank", "For a sword; you don't wield one."))
+
+    def test_imbue_for_the_weapon_held_is_kept(self):
+        dagger = {"equipSlot": "INVTYPE_WEAPON", "type": "Weapon", "subType": "Daggers"}
+        a = one("ROGUE", 16, scroll("Scroll of Imbue Chillknife", self.CHILLKNIFE), weapons=("Daggers",),
+                equipment=[dagger])
+        self.assertEqual(a[:2], ("carry", "For your dagger; use it before a fight."))
+
+    def test_imbue_without_known_weapon_skills_gets_no_advice(self):
+        self.assertIsNone(advice({"characters": {ME: {"snapshot": {"character": {"classFile": "MAGE", "level": 16},
+            "bags": [{"bag": 0, "items": [scroll("Scroll of Imbue Spark", self.SPARK)]}]}}}}).get("Scroll of Imbue Spark"))
+
+    def test_scroll_above_the_character_level_goes_to_the_bank(self):
+        it = item("Scroll of Intellect II", type="Consumable", subType="Scrolls",
+                  tooltip=["Requires Level 20", "Use: Increases the target's Intellect by 8 for 30 min."])
+        self.assertEqual(one("MAGE", 16, it)[:2], ("bank", "Use at level 20; you are level 16."))
+
+    def test_strength_elixir_for_a_mage_is_sold(self):
+        it = scroll("Elixir of Lion's Strength", "Use: Increases your Strength by 4 for 1 hour.", sub="Elixirs")
+        self.assertEqual(one("MAGE", 16, it)[:2], ("sell", "Strength is no use to a Mage."))
+
+    def test_useful_elixir_is_kept(self):
+        it = scroll("Elixir of Wisdom", "Use: Increases your Intellect by 6 for 1 hour.", sub="Elixirs", itemLevel=10)
+        self.assertEqual(one("MAGE", 16, it)[0], "carry")
+
+    def test_outgrown_elixir_gets_no_advice(self):
+        it = scroll("Elixir of Wisdom", "Use: Increases your Intellect by 6 for 1 hour.", sub="Elixirs", itemLevel=10)
+        self.assertIsNone(one("MAGE", 60, it))
+
+    def test_scroll_with_an_unknown_effect_gets_no_advice(self):
+        self.assertIsNone(one("MAGE", 16, scroll("Odd Scroll", "Use: Something strange happens.")))
+
+
+class Ammunition(unittest.TestCase):
+    """Issue #71, finding 3: ammunition is judged against the weapon equipped and the other ammo carried."""
+
+    def arrows(self, name="Razor Arrow", dps=None, count=200, **kw):
+        tip = ["Adds %s damage per second" % dps] if dps else []
+        return item(name, type="Projectile", subType="Arrow", count=count, tooltip=tip, **kw)
+
+    def hunter(self, items, ranged=GUN, **kw):
+        return advice(character("HUNTER", 29, weapons=("Bows", "Guns"), armor=("Leather",), equipment=[ranged],
+                                bags=items, **kw))
+
+    def test_arrows_with_a_gun_equipped_go_to_the_bank(self):
+        a = self.hunter([self.arrows()])["Razor Arrow"]
+        self.assertEqual(a[:2], ("bank", "For a bow; you have a gun equipped."))
+
+    def test_arrows_with_a_bow_equipped_are_kept(self):
+        self.assertEqual(self.hunter([self.arrows()], ranged=BOW)["Razor Arrow"][0], "carry")
+
+    def test_weaker_arrows_are_sold_with_plenty_of_better_ones(self):
+        out = self.hunter([self.arrows("Rough Arrow", 2, 200), self.arrows("Sharp Arrow", 4.5, 800)], ranged=BOW)
+        self.assertEqual(out["Rough Arrow"][:2], ("sell", "Weaker than the Sharp Arrow you carry."))
+        self.assertEqual(out["Sharp Arrow"][0], "carry")
+
+    def test_weaker_arrows_are_a_backup_with_few_better_ones(self):
+        out = self.hunter([self.arrows("Rough Arrow", 2, 200), self.arrows("Sharp Arrow", 4.5, 100)], ranged=BOW)
+        self.assertEqual(out["Rough Arrow"][:2], ("carry", "Backup; Sharp Arrow hits harder."))
+
+    def test_arrows_above_the_character_level_go_to_the_bank(self):
+        a = self.hunter([self.arrows("Jagged Arrow", 13.5, requiredLevel=40)], ranged=BOW)["Jagged Arrow"]
+        self.assertEqual(a[:2], ("bank", "Use at level 40; you are level 29."))
+
+    def test_ammo_for_a_weapon_the_class_cannot_use_is_sold(self):
+        bullets = item("Heavy Shot", type="Projectile", subType="Bullet", count=200)
+        a = advice(character("HUNTER", 29, weapons=("Bows",), equipment=[BOW], bags=[bullets]))["Heavy Shot"]
+        self.assertEqual(a[:2], ("sell", "For a weapon you can't use."))
+
+    def test_no_ranged_weapon_equipped_means_no_advice(self):
+        self.assertNotIn("Razor Arrow", self.hunter([self.arrows()], ranged={"equipSlot": "INVTYPE_HEAD"}))
+
+
+class GearStats(unittest.TestCase):
+    """Issue #71, findings 4 and 10: a piece's stats and effects must suit the class before item level counts."""
+
+    def vest(self, line, **kw):
+        d = dict(quality=2, type="Armor", subType="Cloth", equipSlot="INVTYPE_CHEST", itemLevel=27, requiredLevel=22,
+                 tooltip=["Chest", "40 Armor", line])
+        d.update(kw)
+        return item("Greenweave Vest of Holy Wrath", **d)
+
+    HOLY = "Equip: Increases damage done by Holy spells and effects by up to 7."
+
+    def test_holy_vest_for_a_mage_is_not_kept(self):
+        a = one("MAGE", 16, self.vest(self.HOLY))
+        self.assertIn(a[0], SOLD)
+        self.assertTrue(a[1].startswith("Holy spell damage is no use to a Mage."), a[1])
+
+    def test_holy_vest_for_a_priest_is_judged_on_item_level(self):
+        a = one("PRIEST", 16, self.vest(self.HOLY))
+        self.assertEqual(a[0], "carry")
+        self.assertIn("Equip at level 22", a[1])
+
+    def test_unknown_effect_gets_no_advice(self):
+        self.assertIsNone(one("MAGE", 16, self.vest("Equip: Improves your chance to get a critical strike by 1%.")))
+
+    def test_caster_piece_with_less_armor_is_not_sold_for_its_armor(self):
+        worn = {"equipSlot": "INVTYPE_CHEST", "itemLevel": 27, "quality": 2, "tooltip": ["90 Armor"]}
+        robe = self.vest("Equip: Increases damage done by Frost spells and effects by up to 7.", requiredLevel=10)
+        a = one("MAGE", 16, robe, equipment=[worn])
+        self.assertNotIn(a and a[0], SOLD)
+
+    def test_agility_cloak_for_a_mage_is_not_kept(self):
+        cloak = item("Bandit Cloak", quality=2, type="Armor", subType="Cloth", equipSlot="INVTYPE_CLOAK",
+                     itemLevel=20, tooltip=["Back", "15 Armor", "+5 Agility"])
+        a = one("MAGE", 16, cloak)
+        self.assertIn(a[0], SOLD)
+        self.assertTrue(a[1].startswith("Agility is no use to a Mage."), a[1])
+
+
+class SpecialBags(unittest.TestCase):
+    """Issue #71, finding 5: a quiver, ammo pouch or reagent bag is not compared with ordinary bags."""
+
+    def test_special_bags_get_no_advice(self):
+        quiver = item("Light Leather Quiver", type="Quiver", subType="Quiver", equipSlot="INVTYPE_BAG",
+                      tooltip=["8 Slot Quiver"])
+        reagent = item("Linen Reagent Bag", type="Container", subType="Bag", equipSlot="INVTYPE_BAG",
+                       tooltip=["6 Slot Bag"])
+        db = character("HUNTER", 29, bags=[quiver, reagent])
+        db["characters"][ME]["snapshot"]["bags"] += [{"bag": b, "slots": 10, "free": 0, "items": []} for b in (1, 2, 3, 4)]
+        out = advice(db)
+        self.assertNotIn("Light Leather Quiver", out)
+        self.assertNotIn("Linen Reagent Bag", out)
+
+
+class Materials(unittest.TestCase):
+    """Issue #71, finding 6: a material is kept for a profession only when a learned recipe uses it."""
+
+    WOOL = item("Wool Cloth", count=20, type="Trade Goods", subType="Cloth", tooltip=["Crafting Reagent"])
+
+    def test_cloth_without_a_recipe_goes_to_the_alt_who_uses_it(self):
+        a = one("HUNTER", 29, self.WOOL, profs={"First Aid": 74},
+                recipes={"First Aid": ["Linen Bandage", "Heavy Linen Bandage"]})
+        self.assertEqual(a[:2], ("mail", "To Bcdefghijklm, for Tailoring."))
+
+    def test_cloth_with_a_recipe_is_kept(self):
+        a = one("HUNTER", 29, self.WOOL, profs={"First Aid": 80}, recipes={"First Aid": ["Wool Bandage"]})
+        self.assertEqual(a[:2], ("carry", "First Aid material."))
+
+    def test_no_recipe_list_means_no_advice(self):
+        self.assertIsNone(one("HUNTER", 29, dict(self.WOOL, bound=True), profs={"First Aid": 74}))
+
+    def test_grey_crafting_reagent_is_not_called_junk(self):
+        scraps = item("Ruined Leather Scraps", quality=0, type="Trade Goods", subType="Leather",
+                      tooltip=["Crafting Reagent"])
+        a = one("HUNTER", 29, scraps)
+        self.assertNotEqual(a and a[2], "junk")
+
+
+class LevelAndSkill(unittest.TestCase):
+    """Issue #71, findings 7, 8 and 12: level, First Aid skill and profession tools."""
+
+    def test_food_above_the_character_level_goes_to_the_bank(self):
+        a = one("HUNTER", 20, item("Roasted Quail", type="Consumable", subType="Food & Drink", requiredLevel=35,
+                                   tooltip=["Use: Restores 1392 health over 27 sec."]), healthMax=827)
+        self.assertEqual(a[:2], ("bank", "Use at level 35; you are level 20."))
+
+    def bandage(self, heals, need=None):
+        tip = ["Use: Heals %d damage over 8 sec." % heals] + (["Requires First Aid (%d)" % need] if need else [])
+        return item("Bandage %d" % heals, type="Consumable", subType="Bandages", tooltip=tip)
+
+    def test_bandage_above_first_aid_skill_goes_to_the_bank(self):
+        a = one("HUNTER", 29, self.bandage(301, 80), profs={"First Aid": 40}, healthMax=827)
+        self.assertEqual(a[:2], ("bank", "Needs First Aid 80; you are at 40."))
+
+    def test_weak_bandage_is_sold(self):
+        a = one("HUNTER", 29, self.bandage(66), profs={"First Aid": 74}, healthMax=827)
+        self.assertEqual(a[:2], ("sell", "Too weak: 66 of your 827 health."))
+
+    def test_good_bandage_is_kept(self):
+        a = one("HUNTER", 29, self.bandage(301, 40), profs={"First Aid": 74}, healthMax=827)
+        self.assertEqual(a[:2], ("carry", "Use between pulls."))
+
+    def test_bandage_without_first_aid_gets_no_advice(self):
+        self.assertIsNone(one("HUNTER", 29, self.bandage(301), healthMax=827))
+
+    def tool(self):
+        return item("Mining Pick", type="Weapon", subType="Miscellaneous", equipSlot="INVTYPE_WEAPONMAINHAND")
+
+    def test_tool_without_the_profession_is_sold(self):
+        a = advice(character("HUNTER", 29, bags=[self.tool()]))["Mining Pick"]
+        self.assertEqual(a[:2], ("sell", "You have no Mining."))
+
+    def test_tool_with_the_profession_is_kept(self):
+        a = one("HUNTER", 29, self.tool(), profs={"Mining": 50})
+        self.assertEqual(a[:2], ("carry", "Needed for Mining."))
+
+
+class WellFedFood(unittest.TestCase):
+    """Issue #71, finding 9: Well Fed food is kept only for a buff the tooltip names and the character can use."""
+
+    def fed(self, stat, amount=2, il=5, xp=False):
+        tip = "Use: Restores 61 health over 18 sec. If you eat for 10 seconds you will become well fed and gain %d %s for 15 min." % (amount, stat)
+        if xp:
+            tip = "Use: Restores 61 health over 18 sec. If you eat for 10 seconds you will become well fed and gain 5% more experience for 15 min."
+        return item("Fed %s" % stat, type="Consumable", subType="Food & Drink", itemLevel=il, tooltip=[tip])
+
+    def test_buff_without_experience_is_not_called_an_xp_food(self):
+        a = one("WARRIOR", 10, self.fed("Spirit", il=8), healthMax=200)
+        self.assertNotEqual(a[1], "Well Fed: +5% XP from kills for 15 min.")
+
+    def test_experience_food_is_kept(self):
+        a = one("WARRIOR", 10, self.fed("x", xp=True, il=8), healthMax=200)
+        self.assertEqual(a[:2], ("carry", "Well Fed: +5% XP from kills for 15 min."))
+
+    def test_outgrown_buff_food_is_judged_as_plain_food(self):
+        a = one("MAGE", 50, self.fed("Spirit"), healthMax=3000)
+        self.assertEqual(a[:2], ("sell", "Too weak: 61 of your 3000 health."))
+
+
+class QuestItems(unittest.TestCase):
+    """Issue #71, finding 11: a quest item is kept only for a quest still in the log."""
+
+    PELT = item("Gray Bear Tongue", type="Quest", subType="Quest", tooltip=["Quest Item"])
+
+    def test_item_for_a_quest_in_the_log_is_kept(self):
+        q = [{"title": "Bear Necessities", "objectives": [{"text": "Gray Bear Tongue: 3/10"}]}]
+        self.assertEqual(one("HUNTER", 29, self.PELT, quests=q)[:2], ("quest", "For Bear Necessities."))
+
+    def test_item_for_no_quest_in_the_log_gets_no_advice(self):
+        q = [{"title": "Other Quest", "objectives": [{"text": "Wolf Fang: 1/5"}]}]
+        self.assertIsNone(one("HUNTER", 29, self.PELT, quests=q))
+
+    def test_without_a_quest_log_no_advice(self):
+        self.assertIsNone(one("HUNTER", 29, self.PELT))
+
+    def test_item_that_starts_a_quest_is_kept(self):
+        it = item("Torn Letter", type="Quest", tooltip=["This Item Begins a Quest"])
+        self.assertEqual(one("HUNTER", 29, it)[:2], ("quest", "Starts a quest."))
+
+
+class CategoryIsNeverProof(unittest.TestCase):
+    """Issue #71, request C: a high-level character carrying low-level items of every consumable and container kind
+    is never told to keep, use or equip any of them."""
+
+    def low_items(self):
+        consumable = lambda name, sub, text, il=5: item(name, type="Consumable", subType=sub, itemLevel=il, tooltip=[text])
+        return [
+            consumable("Tough Jerky", "Food & Drink", "Use: Restores 61 health over 18 sec."),
+            consumable("Refreshing Spring Water", "Food & Drink", "Use: Restores 151 mana over 18 sec."),
+            consumable("Minor Healing Potion", "Potions", "Use: Restores 70 to 90 health."),
+            consumable("Minor Mana Potion", "Potions", "Use: Restores 140 to 180 mana."),
+            consumable("Elixir of Lion's Strength", "Elixirs", "Use: Increases your Strength by 4 for 1 hour."),
+            consumable("Elixir of Minor Agility", "Elixirs", "Use: Increases your Agility by 4 for 1 hour."),
+            consumable("Scroll of Stamina", "Scrolls", "Use: Increases the target's Stamina by 3 for 30 min."),
+            consumable("Scroll of Imbue Spark", "Scrolls", "Use: Imbues a sword with lightning for 30 min."),
+            consumable("Linen Bandage", "Bandages", "Use: Heals 66 damage over 6 sec."),
+            consumable("Herb Baked Egg", "Food & Drink", "Use: Restores 61 health over 18 sec. If you eat for 10 "
+                       "seconds you will become well fed and gain 2 Stamina and Spirit for 15 min."),
+            item("Rough Arrow", type="Projectile", subType="Arrow", count=200),
+            item("Light Leather Quiver", type="Quiver", subType="Quiver", equipSlot="INVTYPE_BAG", tooltip=["8 Slot Quiver"]),
+            item("Linen Reagent Bag", type="Container", subType="Bag", equipSlot="INVTYPE_BAG", tooltip=["6 Slot Bag"]),
+            item("Bandit Cloak", quality=2, type="Armor", subType="Cloth", equipSlot="INVTYPE_CLOAK", itemLevel=20,
+                 tooltip=["Back", "15 Armor", "+5 Agility"]),
+            item("Gray Bear Tongue", type="Quest", tooltip=["Quest Item"]),
+        ]
+
+    CLOAK = {"equipSlot": "INVTYPE_CLOAK", "itemLevel": 60, "quality": 3, "tooltip": ["60 Armor", "+15 Agility"]}
+
+    def check(self, cls, weapons, equipment):
+        db = character(cls, 60, profs={"First Aid": 300}, weapons=weapons, equipment=equipment + [self.CLOAK],
+                       bags=self.low_items(),
+                       quests=[], healthMax=4000, powerMax=5000, powerType=[0, "MANA"])
+        out = advice(db)
+        self.assertGreaterEqual(len(out), 9, out)   # the rules do judge these items; none is kept
+        for name, a in out.items():
+            self.assertNotIn(a[0], ("carry", "use", "equip"), "%s: %s for %s" % (name, a, cls))
+
+    def test_mage(self):
+        self.check("MAGE", ("Staves", "Wands"), [STAFF])
+
+    def test_hunter_with_a_gun(self):
+        self.check("HUNTER", ("Bows", "Guns", "One-Handed Axes"), [GUN])

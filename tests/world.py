@@ -30,6 +30,12 @@ ITEMS = {
 }
 
 
+# The Leatherworking window as the player sees it; a world with "tradeSkill" set has it open at login.
+LEATHERWORKING = {"profession": "Leatherworking", "recipes": [
+    {"id": 2149, "name": "Handstitched Leather Boots", "difficulty": 1},
+    {"id": 2152, "name": "Light Armor Kit", "difficulty": 0}]}
+
+
 def world():
     return {
         "character": {

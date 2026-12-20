@@ -35,8 +35,54 @@ local CLOTH_ONLY = { MAGE = true, PRIEST = true, WARLOCK = true }
 local WEAPON_DPS_CLASSES = { WARRIOR = true, ROGUE = true, HUNTER = true, PALADIN = true }
 local ARMOR_KINDS = { Cloth = 1, Leather = 2, Mail = 3, Plate = 4 }
 local KEEP_FOOD = 20
--- Plain food or drink restoring less than this share of the character's maximum health or mana is not worth carrying.
-local WEAK_FOOD = 0.25
+-- Food, drink, potions and bandages restoring less than this share of the character's maximum health or mana
+-- are not worth carrying.
+local WEAK_RESTORE = 0.25
+-- Weaker ammunition is sold once the character carries at least this much of a stronger kind.
+local AMMO_ENOUGH = 400
+-- Stats a class gets nothing from, on gear and from elixirs and scrolls. Only stats that are clearly of no use.
+local USELESS_STATS = {
+    MAGE = { Strength = true, Agility = true, ["Attack Power"] = true },
+    PRIEST = { Strength = true, Agility = true, ["Attack Power"] = true },
+    WARLOCK = { Strength = true, Agility = true, ["Attack Power"] = true },
+    WARRIOR = { Intellect = true },
+    ROGUE = { Intellect = true },
+}
+local KNOWN_STATS = { Strength = true, Agility = true, Stamina = true, Intellect = true, Spirit = true, Armor = true, ["Attack Power"] = true }
+-- "Equip:" effects on gear, and the classes that get something from each. An effect not listed here is unknown.
+local CASTERS = { MAGE = true, PRIEST = true, WARLOCK = true, DRUID = true, SHAMAN = true, PALADIN = true }
+local HEALERS = { PRIEST = true, DRUID = true, SHAMAN = true, PALADIN = true }
+local MANA_USERS = { MAGE = true, PRIEST = true, WARLOCK = true, DRUID = true, SHAMAN = true, PALADIN = true, HUNTER = true }
+local EFFECTS = {
+    { "Holy spells", "Holy spell damage", { PRIEST = true, PALADIN = true } },
+    { "Fire spells", "Fire spell damage", { MAGE = true, WARLOCK = true, SHAMAN = true } },
+    { "Frost spells", "Frost spell damage", { MAGE = true, SHAMAN = true } },
+    { "Shadow spells", "Shadow spell damage", { PRIEST = true, WARLOCK = true } },
+    { "Nature spells", "Nature spell damage", { DRUID = true, SHAMAN = true } },
+    { "Arcane spells", "Arcane spell damage", { MAGE = true, DRUID = true } },
+    { "healing done by spells", "Spell healing", HEALERS },
+    { "magical spells", "Spell damage", CASTERS },
+    { "Attack Power", "Attack Power", { WARRIOR = true, ROGUE = true, HUNTER = true, PALADIN = true, SHAMAN = true, DRUID = true } },
+    { "mana per 5", "Mana regeneration", MANA_USERS },
+    { "mana every 5", "Mana regeneration", MANA_USERS },
+}
+-- Gathering and crafting tools, by name, and the profession each one serves.
+local TOOLS = {
+    ["Mining Pick"] = "Mining", ["Skinning Knife"] = "Skinning", ["Blacksmith Hammer"] = "Blacksmithing",
+    ["Arclight Spanner"] = "Engineering", ["Gyromatic Micro-Adjustor"] = "Engineering",
+}
+-- Words in a container's name that mark a special bag (it holds one kind of item only).
+local SPECIAL_BAG = { "Quiver", "Pouch", "Reagent", "Soul", "Herb", "Enchant", "Bandolier", "Ammo", "Mining", "Gem", "Satchel of Cenarius" }
+-- Words in an imbue scroll's tooltip, and the weapon skills each one names.
+local IMBUE_WEAPONS = {
+    { "dagger", "a dagger", { "Daggers" } },
+    { "sword", "a sword", { "One-Handed Swords", "Two-Handed Swords" } },
+    { "mace", "a mace", { "One-Handed Maces", "Two-Handed Maces" } },
+    { "axe", "an axe", { "One-Handed Axes", "Two-Handed Axes" } },
+    { "staff", "a staff", { "Staves" } },
+    { "polearm", "a polearm", { "Polearms" } },
+}
+local RANGED_WORD = { Bows = "bow", Crossbows = "crossbow", Guns = "gun", Thrown = "thrown weapon", Wands = "wand" }
 local TIGHT_BAGS = 6
 
 local function list(t) return type(t) == "table" and t or {} end
@@ -85,7 +131,7 @@ function R.context(db, charKey)
     if type(s) ~= "table" or type(s.character) ~= "table" then return nil end
     local c = s.character
     local ctx = {
-        name = c.name or firstName(charKey), class = c.classFile, level = tonumber(c.level) or 1, faction = c.faction,
+        name = c.name or firstName(charKey), class = c.classFile, className = c.class, level = tonumber(c.level) or 1, faction = c.faction,
         takenAt = s.takenAt, profs = {}, armor = nil, weapons = nil, equipped = {}, others = {},
         prices = {}, foods = {}, freeSlots = 0, bagCount = 0, smallestBag = nil, counts = {},
     }
@@ -165,14 +211,43 @@ function R.context(db, charKey)
     local token = type(pt) == "table" and pt[2] or nil
     local ptype = type(pt) == "table" and pt[1] or pt
     if token == "MANA" or (token == nil and tonumber(ptype) == 0) then ctx.manaMax = num(c.powerMax) end
-    ctx.plain = { health = {}, mana = {} }
+    ctx.plain = { health = {}, mana = {}, wellFed = {} }
     for _, b in ipairs(list(s.bags)) do
         for _, it in ipairs(list(type(b) == "table" and b.items)) do
-            if type(it) == "table" and it.name and it.subType == "Food & Drink" and not tipHas(it, "well fed") then
-                for kind in pairs(ctx.plain) do
+            if type(it) == "table" and it.name and it.subType == "Food & Drink" then
+                if tipHas(it, "well fed") then ctx.plain.wellFed[it.name] = true end
+                for kind in pairs({ health = true, mana = true }) do
                     local n = tipFind(it, "[Rr]estores ([%d,]+) " .. kind)
                     n = n and tonumber((n:gsub(",", "")))
                     if n then ctx.plain[kind][it.name] = n end
+                end
+            end
+        end
+    end
+    -- the quest log, when the snapshot has one (nil otherwise: quest advice then stays silent)
+    if type(s.quests) == "table" then ctx.quests = s.quests end
+    -- learned recipes, per profession, from the profession windows the player opened
+    ctx.recipes = {}
+    for prof, rec in pairs(list(store.recipes)) do
+        if type(rec) == "table" and type(rec.recipes) == "table" then
+            local names = {}
+            for _, r in ipairs(rec.recipes) do
+                if type(r) == "table" and r.learned and type(r.name) == "string" then names[#names + 1] = r.name end
+            end
+            ctx.recipes[prof] = names
+        end
+    end
+    -- the ranged weapon worn, and the ammunition carried (damage per second, count)
+    local ranged = ctx.equipped.INVTYPE_RANGED
+    ctx.ranged = type(ranged) == "table" and type(ranged[1]) == "table" and ranged[1].subType or nil
+    ctx.ammo = {}
+    for _, b in ipairs(list(s.bags)) do
+        for _, it in ipairs(list(type(b) == "table" and b.items)) do
+            if type(it) == "table" and it.name and it.type == "Projectile" then
+                local dps = tonumber((tipFind(it, "Adds ([%d%.]+) damage per second")))
+                local need = tonumber(it.requiredLevel) or 0
+                if dps and need <= ctx.level then
+                    ctx.ammo[it.name] = { kind = it.subType, dps = dps, count = ctx.counts[it.name] or 0 }
                 end
             end
         end
@@ -230,6 +305,50 @@ local function dispose(ctx, item, why)
     return "sell", why
 end
 
+-- An item the character is too low to use: bank it until then.
+local function levelGate(ctx, item)
+    local need = tonumber((tipFind(item, "^Requires Level (%d+)"))) or tonumber(item.requiredLevel) or 0
+    if need > ctx.level then return "bank", "Use at level " .. need .. "; you are level " .. ctx.level .. "." end
+end
+
+local function statName(text)
+    text = text:gsub("^your ", ""):gsub("^%l", string.upper)
+    if text == "armor" then return "Armor" end
+    return text
+end
+
+-- What the item's stats are worth to this class: any useful, the first useless, any unknown "Equip:" effect.
+local function statsFor(ctx, item)
+    local useless = USELESS_STATS[ctx.class or ""] or {}
+    local useful, bad, unknown, any = false, nil, false, false
+    for _, line in ipairs(list(item.tooltip)) do
+        if type(line) == "string" then
+            local stat = line:match("^%+%d+ (%a[%a ]*)$")
+            if stat then
+                any = true
+                if useless[stat] then bad = bad or stat else useful = true end
+            elseif line:find("^Equip:") then
+                any = true
+                local known = false
+                for _, e in ipairs(EFFECTS) do
+                    if line:find(e[1], 1, true) then
+                        known = true
+                        if e[3][ctx.class or ""] then useful = true else bad = bad or e[2] end
+                        break
+                    end
+                end
+                if not known then unknown = true end
+            end
+        end
+    end
+    return any, useful, bad, unknown
+end
+
+local function className(ctx)
+    local c = ctx.className or tostring(ctx.class or "you"):lower():gsub("^%l", string.upper)
+    return c
+end
+
 local function hasConsumer(profs, kinds)
     for _, p in ipairs(kinds) do if profs[p] then return p end end
 end
@@ -243,8 +362,23 @@ local function gearRule(ctx, item)
         if ctx.profs["Fishing"] then return "carry", "Needed for Fishing.", "tool" end
         return dispose(ctx, item, "You have no Fishing.")
     end
-    if item.type == "Weapon" and sub == "Miscellaneous" then return "carry", "Profession tool.", "tool" end
+    local tool = TOOLS[item.name]
+    if tool then
+        if ctx.profs[tool] then return "carry", "Needed for " .. tool .. ".", "tool" end
+        if not item.bound then
+            for _, o in ipairs(ctx.others) do
+                if o.profs[tool] then return "mail", "To " .. o.name .. ", for " .. tool .. ".", "tool" end
+            end
+        end
+        return dispose(ctx, item, "You have no " .. tool .. ".")
+    end
+    if item.type == "Weapon" and sub == "Miscellaneous" then return nil end   -- a tool not listed above: unknown
     if slot == "INVTYPE_BAG" then
+        -- only a plain bag compares with plain bags; a quiver, pouch or special bag holds one kind of item
+        if item.type ~= "Container" or sub ~= "Bag" then return nil end
+        for _, word in ipairs(SPECIAL_BAG) do
+            if item.name:find(word, 1, true) then return nil end
+        end
         local n = tonumber((tipFind(item, "(%d+) Slot")))
         if not n then return nil end
         if ctx.bagCount < 4 then return "equip", n .. " slots, and a bag slot is empty.", "bag" end
@@ -291,7 +425,13 @@ local function gearRule(ctx, item)
         end
         return dispose(ctx, item, dps .. " DPS vs " .. wdps .. " equipped.")
     end
-    -- armor: compare with the weakest piece worn in that slot
+    -- armor: its stats must suit the class before anything else is compared
+    local any, useful, bad, unknown = statsFor(ctx, item)
+    if any then
+        if unknown then return nil end
+        if bad and not useful then return dispose(ctx, item, bad .. " is no use to a " .. className(ctx) .. ".") end
+    end
+    -- then compare with the weakest piece worn in that slot
     if slot == "INVTYPE_FINGER" or slot == "INVTYPE_TRINKET" or slot == "INVTYPE_NECK" or sub == "Miscellaneous" then return nil end
     if not worn or #worn == 0 then
         if need > ctx.level then return "carry", "Equip at level " .. need .. "; that slot is empty.", "gear" end
@@ -300,7 +440,7 @@ local function gearRule(ctx, item)
     local w = worn[1]
     local a, wa = tonumber((tipFind(item, "^(%d+) Armor"))), tonumber((tipFind(w, "^(%d+) Armor")))
     local il, wil = tonumber(item.itemLevel) or 0, tonumber(w.itemLevel) or 0
-    local hasStats = tipHas(item, "+") or tipHas(w, "+")
+    local hasStats = tipHas(item, "+") or tipHas(w, "+") or tipHas(item, "Equip:") or tipHas(w, "Equip:")
     if hasStats then
         if il > wil + 2 and (tonumber(item.quality) or 0) >= (tonumber(w.quality) or 0) then
             if need > ctx.level then return "carry", "Equip at level " .. need .. ": item level " .. il .. " vs " .. wil .. ".", "gear" end
@@ -321,13 +461,32 @@ end
 
 -- Plain food or drink against the character's maximum health or mana, and against the best one carried.
 -- Silent when the amount or the maximum is unknown.
+-- Restores less than a quarter of the maximum: sell it, or "silent" when it cannot be sold.
+local function tooWeak(ctx, item, n, max, kind)
+    if n < max * WEAK_RESTORE then
+        local a, why = dispose(ctx, item, "Too weak: " .. n .. " of your " .. max .. " " .. kind .. ".")
+        return a or "silent", why
+    end
+end
+
+local function num(text) return tonumber((tostring(text or ""):gsub(",", ""))) end
+
+-- Made for a character more than OUTGROWN levels lower: its fixed bonus no longer proves anything.
+local OUTGROWN = 20
+local function outgrown(ctx, item)
+    local il = tonumber(item.itemLevel)
+    return il ~= nil and il > 0 and il + OUTGROWN < ctx.level
+end
+
 local function restoreRule(ctx, item, kind, max, verb, otherwise, rule)
     local n = ctx.plain[kind][item.name]
     if not n or not max then return nil end
-    if n < max * WEAK_FOOD then return dispose(ctx, item, "Too weak: " .. n .. " of your " .. max .. " " .. kind .. ".") end
+    local a, why = tooWeak(ctx, item, n, max, kind)
+    if a == "silent" then return nil end
+    if a then return a, why end
     local best, most = nil, n
     for name, m in pairs(ctx.plain[kind]) do
-        if m > most or (best and m == most and name < best) then best, most = name, m end
+        if not ctx.plain.wellFed[name] and (m > most or (best and m == most and name < best)) then best, most = name, m end
     end
     if best then
         local more = kind == "health" and " heals more." or " restores more."
@@ -345,7 +504,13 @@ local function foodRule(ctx, item)
     end
     local f = ctx.foods[item.name]
     if f then
-        if not ctx.bestFood then return "carry", "Well Fed: +5% XP from kills for 15 min.", "food" end
+        if outgrown(ctx, item) then
+            return restoreRule(ctx, item, "health", ctx.healthMax, "Eat", "Food; its buff is too small for you.", "food")
+        end
+        if not ctx.bestFood then
+            if tipHas(item, "experience") then return "carry", "Well Fed: +5% XP from kills for 15 min.", "food" end
+            return restoreRule(ctx, item, "health", ctx.healthMax, "Eat", "Food; its buff is no use to you.", "food")
+        end
         if item.name == ctx.bestFood then
             local extra = f.count - KEEP_FOOD
             return "carry", "Best food: " .. f.amount .. " " .. tostring(f.stat) .. "."
@@ -384,16 +549,167 @@ local function recipeRule(ctx, item)
     return dispose(ctx, item, "None of your characters has " .. prof .. ".")
 end
 
+local function potionRule(ctx, item)
+    local mana, health = tipHas(item, "mana"), tipHas(item, "health")
+    local kind = (mana and not health and "mana") or (health and not mana and "health") or nil
+    if not kind then return nil end
+    if kind == "mana" and NO_MANA[ctx.class or ""] then return dispose(ctx, item, "Mana potion; your class has no mana.") end
+    local _, top = tipFind(item, "[Rr]estores ([%d,]+) to ([%d,]+) " .. kind)
+    top = num(top) or num((tipFind(item, "[Rr]estores ([%d,]+) " .. kind)))
+    local max = kind == "mana" and ctx.manaMax or ctx.healthMax
+    if not top or not max then return nil end
+    local a, why = tooWeak(ctx, item, top, max, kind)
+    if a == "silent" then return nil end
+    if a then return a, why end
+    return "carry", "Emergency use; put it on a bar."
+end
+
+local function bandageRule(ctx, item)
+    local fa = ctx.profs["First Aid"]
+    if not fa then return nil end
+    local need = tonumber((tipFind(item, "Requires First Aid %((%d+)%)")))
+    if need and need > fa.rank then return "bank", "Needs First Aid " .. need .. "; you are at " .. fa.rank .. "." end
+    local heals = num((tipFind(item, "[Hh]eals ([%d,]+) damage")))
+    if not heals or not ctx.healthMax then return nil end
+    local a, why = tooWeak(ctx, item, heals, ctx.healthMax, "health")
+    if a == "silent" then return nil end
+    if a then return a, why end
+    return "carry", "Use between pulls."
+end
+
+-- Every weapon the character has equipped, by its subtype ("Daggers", "Staves", "Guns").
+local function wielded(ctx)
+    local out = {}
+    for _, group in pairs(ctx.equipped) do
+        for _, e in ipairs(group) do
+            if type(e) == "table" and e.type == "Weapon" and e.subType then out[e.subType] = true end
+        end
+    end
+    return out
+end
+
+local function buffRule(ctx, item)
+    -- a weapon imbue: only for the weapon it names
+    if tipHas(item, "mbue") then
+        local text = ""
+        for _, line in ipairs(list(item.tooltip)) do if type(line) == "string" then text = text .. " " .. line:lower() end end
+        for _, w in ipairs(IMBUE_WEAPONS) do
+            if text:find("%f[%a]" .. w[1] .. "%f[%A]") then
+                local held, skill = wielded(ctx), false
+                for _, sub in ipairs(w[3]) do
+                    if held[sub] then return "carry", "For your " .. w[1] .. "; use it before a fight." end
+                    if ctx.weapons and ctx.weapons[sub] then skill = true end
+                end
+                if not ctx.weapons then return nil end
+                if skill then return "bank", "For " .. w[2] .. "; you don't wield one." end
+                return dispose(ctx, item, "For " .. w[2] .. "; you can't use one.")
+            end
+        end
+        return nil
+    end
+    -- a stat bonus: only when the class gets something from that stat, and not from an item long outgrown
+    local stat
+    for _, line in ipairs(list(item.tooltip)) do
+        if type(line) == "string" then
+            local low = line:lower()
+            if low:find("increases") then
+                for name in pairs(KNOWN_STATS) do
+                    if low:find(name:lower(), 1, true) then stat = name end
+                end
+            end
+        end
+    end
+    if not stat then return nil end
+    if (USELESS_STATS[ctx.class or ""] or {})[stat] then
+        return dispose(ctx, item, stat .. " is no use to a " .. className(ctx) .. ".")
+    end
+    if outgrown(ctx, item) then return nil end
+    return "carry", "Use it when it helps; don't hoard it."
+end
+
+local function ammoRule(ctx, item)
+    if not ctx.weapons then return nil end
+    local sub = item.subType or ""
+    local fits = (sub == "Arrow" and (ctx.weapons["Bows"] or ctx.weapons["Crossbows"])) or (sub == "Bullet" and ctx.weapons["Guns"])
+    if not fits then return dispose(ctx, item, "For a weapon you can't use.") end
+    if not ctx.ranged then return nil end
+    local takes = (ctx.ranged == "Guns" and "Bullet") or ((ctx.ranged == "Bows" or ctx.ranged == "Crossbows") and "Arrow") or nil
+    if takes ~= sub then
+        if not RANGED_WORD[ctx.ranged] then return nil end
+        local wants = sub == "Arrow" and "a bow" or "a gun"
+        return "bank", "For " .. wants .. "; you have a " .. RANGED_WORD[ctx.ranged] .. " equipped."
+    end
+    local gate, why = levelGate(ctx, item)
+    if gate then return gate, why end
+    local mine = ctx.ammo[item.name]
+    if not mine then return "carry", "Ammunition for your weapon." end   -- fits the weapon worn; nothing to compare
+    local best, top
+    for name, a in pairs(ctx.ammo) do
+        if a.kind == sub and a.dps > (top and top.dps or mine.dps) then best, top = name, a end
+    end
+    if best then
+        if top.count >= AMMO_ENOUGH then
+            local a2, w2 = dispose(ctx, item, "Weaker than the " .. best .. " you carry.")
+            if a2 and #w2 > MAX_NOTE then a2, w2 = dispose(ctx, item, "Weaker than other ammo you carry.") end
+            return a2, w2
+        end
+        local text = "Backup; " .. best .. " hits harder."
+        if #text > MAX_NOTE then text = "Backup; you carry stronger ammo." end
+        return "carry", text
+    end
+    return "carry", "Ammunition for your weapon."
+end
+
+local function questRule(ctx, item)
+    if tipHas(item, "This Item Begins a Quest") then return "quest", "Starts a quest." end
+    if not ctx.quests then return nil end
+    local name = item.name:lower()
+    for _, q in ipairs(ctx.quests) do
+        if type(q) == "table" then
+            local texts = { q.objectiveText }
+            for _, o in ipairs(list(q.objectives)) do texts[#texts + 1] = type(o) == "table" and o.text or o end
+            for _, t in ipairs(texts) do
+                if type(t) == "string" and t:lower():find(name, 1, true) then
+                    local title = tostring(q.title or "")
+                    local note = "For " .. title .. "."
+                    if title == "" or #note > MAX_NOTE then note = "For a quest in your log." end
+                    return "quest", note
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- A learned recipe of that profession whose name starts with the material's first word (Wool Cloth -> Wool Bandage).
+local function usesIt(recipes, item)
+    local word = tostring(item.name):match("^(%a+)")
+    if not word or #word < 4 then return false end
+    for _, r in ipairs(recipes) do
+        if r:find("%f[%a]" .. word .. "%f[%A]") then return true end
+    end
+    return false
+end
+
 local function tradeRule(ctx, item)
     if not tipHas(item, "Crafting Reagent") then return nil end
     local kinds = CONSUMERS[item.subType or ""]
     if not kinds then return nil end
     local mine = hasConsumer(ctx.profs, kinds)
     if mine then
-        if ctx.freeSlots < TIGHT_BAGS then
-            return "bank", mine .. " material; bags are nearly full.", "trade"
+        -- the character has a profession that uses this kind of material; it is kept only if a learned recipe uses it
+        local checked = false
+        for _, p in ipairs(kinds) do
+            local recipes = ctx.profs[p] and ctx.recipes[p]
+            if recipes then
+                checked = true
+                if usesIt(recipes, item) then
+                    if ctx.freeSlots < TIGHT_BAGS then return "bank", p .. " material; bags are nearly full.", "trade" end
+                    return "carry", p .. " material.", "trade"
+                end
+            end
         end
-        return "carry", mine .. " material.", "trade"
+        if not checked then return nil end
     end
     if not item.bound then
         for _, o in ipairs(ctx.others) do
@@ -401,6 +717,7 @@ local function tradeRule(ctx, item)
             if theirs then return "mail", "To " .. o.name .. ", for " .. theirs .. ".", "trade" end
         end
     end
+    if mine then return nil end
     return dispose(ctx, item, "None of your characters uses it.")
 end
 
@@ -409,24 +726,27 @@ function R.advise(ctx, item)
     if type(ctx) ~= "table" or type(item) ~= "table" or not item.name then return nil end
     local t, sub, q = item.type or "", item.subType or "", tonumber(item.quality) or 1
     if item.itemID == 6948 or item.name == "Hearthstone" then return "carry", "Your way home.", "hearthstone" end
-    if t == "Quest" or tipHas(item, "Quest Item") then return "quest", "Quest item.", "quest" end
+    if t == "Quest" or tipHas(item, "Quest Item") or tipHas(item, "This Item Begins a Quest") then
+        local a, n = questRule(ctx, item)
+        if a then return a, n, "quest" end
+        return nil
+    end
     local a, n, rule = gearRule(ctx, item)
     if a then return a, n, rule or "gear" end
     if t == "Armor" or t == "Weapon" or t == "Container" then
         return nil
     end
     if t == "Projectile" then
-        local w = ctx.weapons
-        if not w then return nil end
-        if (sub == "Arrow" and (w["Bows"] or w["Crossbows"])) or (sub == "Bullet" and w["Guns"]) then return "carry", "Ammunition for your weapon.", "ammo" end
-        return dispose(ctx, item, "For a weapon you can't use.")
+        local a2, n2 = ammoRule(ctx, item)
+        if a2 then return a2, n2, "ammo" end
+        return nil
     end
     if t == "Recipe" then
         a, n, rule = recipeRule(ctx, item)
         if a then return a, n, rule or "recipe" end
         return nil
     end
-    if q == 0 then
+    if q == 0 and not tipHas(item, "Crafting Reagent") then
         if (tonumber(item.sellPriceEach) or 0) > 0 then return "sell", "Poor quality. Nothing uses it.", "junk" end
         return nil
     end
@@ -443,17 +763,20 @@ function R.advise(ctx, item)
                 return nil
             end
         end
-        if sub == "Food & Drink" then
-            a, n, rule = foodRule(ctx, item)
-            if a then return a, n, rule or "food" end
-            return nil
+        local handlers = {
+            ["Food & Drink"] = { foodRule, "food" }, Potions = { potionRule, "potion" }, Bandages = { bandageRule, "bandage" },
+            Elixirs = { buffRule, "buff" }, Scrolls = { buffRule, "buff" },
+        }
+        local h = handlers[sub]
+        if not h then return nil end
+        -- a mana item for a class without mana is never worth keeping, whatever its level
+        local mana = tipHas(item, "mana") and not tipHas(item, "health")
+        if not (mana and NO_MANA[ctx.class or ""]) then
+            local gate, why = levelGate(ctx, item)
+            if gate then return gate, why, h[2] end
         end
-        if sub == "Potions" then return "carry", "Emergency use; put it on a bar.", "potion" end
-        if sub == "Bandages" then
-            if ctx.profs["First Aid"] then return "carry", "Use between pulls.", "bandage" end
-            return nil
-        end
-        if sub == "Elixirs" or sub == "Scrolls" then return "carry", "Use it when it helps; don't hoard it.", "buff" end
+        a, n, rule = h[1](ctx, item)
+        if a then return a, n, rule or h[2] end
         return nil
     end
     if t == "Trade Goods" or t == "Reagent" then

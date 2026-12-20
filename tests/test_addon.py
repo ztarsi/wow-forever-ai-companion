@@ -367,7 +367,9 @@ class Tooltips(GameTest):
                 self.assertLessEqual(len(left), 48, left)
 
     def test_rule_advice(self):
-        g = self.game()
+        w = W.world()
+        w["tradeSkill"] = W.LEATHERWORKING
+        g = self.game(w)
         lines = g.hover(W.LEATHER)
         self.assertEqual(lines[1], ("AI Companion: Keep in bags", "rule"))
         self.assertEqual(lines[2][0], "Leatherworking material.")
@@ -390,8 +392,14 @@ class Tooltips(GameTest):
         for item_id in W.ITEMS:
             self.assert_short(g.hover(item_id))
 
+    def test_material_with_no_known_recipe_gets_no_advice(self):
+        g = self.game()                                  # Leatherworking window never opened: recipes unknown
+        self.assertFalse(any(l[1] == "rule" for l in g.hover(W.LEATHER)))
+
     def test_price_line_after_auction_check(self):
-        g = self.game()
+        w = W.world()
+        w["tradeSkill"] = W.LEATHERWORKING
+        g = self.game(w)
         Auction.run_check(self, g)
         lines = g.hover(W.LEATHER)
         self.assertEqual(lines[-1], ("Auction 40c (120 listed, just now)", "vendor 15c"))
@@ -437,6 +445,7 @@ def sort_world():
     w["items"][W.ARROWS]["family"] = 1
     w["bags"][2] = {"slots": 4, "name": "Light Quiver", "family": 1, "items": {2: {"id": W.ARROWS, "count": 200}}}
     w["bags"][1]["items"][3] = {"id": W.LEATHER, "count": 5}
+    w["tradeSkill"] = W.LEATHERWORKING            # known recipes: Light Leather is the Hunter's own material
     return w
 
 
@@ -1344,7 +1353,7 @@ class WithoutDataFolder(GameTest):
         g = self.game(with_data=False)
         self.assertTrue(any("ready" in line for line in g.chat()))
         self.assertIs(g.char()["snapshot"]["client"]["dataAddon"], False)
-        lines = g.hover(W.LEATHER)                       # built-in rule advice still shows
+        lines = g.hover(W.JUNK)                          # built-in rule advice still shows
         self.assertEqual(lines[1][1], "rule")
         m = to_py(g.ns["AICompanion"].panel.currentModel()[0])
         self.assertFalse(m["hasPlan"])
