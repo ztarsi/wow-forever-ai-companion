@@ -67,6 +67,10 @@ def sweep_items():
         out.append(item("Food %s" % stat, count=200, type="Consumable", subType="Food & Drink",
                         tooltip=["Use: Restores 2148 health over 30 sec. If you spend at least 10 seconds eating "
                                  "you will become well fed and gain 25 %s for 15 min." % stat]))
+    for kind, word in (("Food", "health"), ("Drink", "mana")):   # issue #70: plain food and drink, weak and strong
+        for amount in (72, 99999):
+            out.append(item("Abcdefghijklmnopqrstuvwxyz Plain %s %d" % (kind, amount), type="Consumable",
+                            subType="Food & Drink", tooltip=["Use: Restores %d %s over 30 sec." % (amount, word)]))
     out.append(item("Big Bag", type="Container", subType="Bag", equipSlot="INVTYPE_BAG", tooltip=["18 Slot Bag"]))
     out.append(item("Small Bag", type="Container", subType="Bag", equipSlot="INVTYPE_BAG", tooltip=["4 Slot Bag"]))
     out.append(item("Fishing Pole", type="Weapon", subType="Fishing Pole", equipSlot="INVTYPE_2HWEAPON"))
@@ -88,7 +92,9 @@ def db_for(cls, profs, level, worn=True):
     me = LONGEST_NAME + "@Realm"
     alt = "Bcdefghijklm@Realm"
     return {"characters": {
-        me: {"snapshot": {"takenAt": 1, "character": {"name": LONGEST_NAME, "classFile": cls, "level": level},
+        me: {"snapshot": {"takenAt": 1, "character": {"name": LONGEST_NAME, "classFile": cls, "level": level,
+                                                         "healthMax": 99999, "powerMax": 99999,
+                                                         "powerType": [0, "MANA"]},
                           "skills": {"professions": [{"name": p, "rank": 1, "max": 75} for p in profs]},
                           "skillsModern": {"allSkills": skills}, "equipment": equipment, "bags": bags}},
         alt: {"snapshot": {"character": {"name": "Bcdefghijklm"},
@@ -122,9 +128,10 @@ class RuleText(unittest.TestCase):
 
 
 class RuleDecisions(unittest.TestCase):
-    def advise(self, cls, it, profs=("Leatherworking",), level=20):
+    def advise(self, cls, it, profs=("Leatherworking",), level=20, **character):
         lua = rules()
         db, key = db_for(cls, list(profs), level)
+        db["characters"][key]["snapshot"]["character"].update(character)
         db["characters"][key]["snapshot"]["bags"][0]["items"] = [it]
         out = to_py(lua.globals().AICompanionRules.adviseAll(lua.table_from(db, recursive=True), key)[0])
         a = (out or {}).get(it["name"])
@@ -139,7 +146,7 @@ class RuleDecisions(unittest.TestCase):
 
     def test_mana_drink_for_a_mage_is_kept(self):
         a = self.advise("MAGE", item("Water", type="Consumable", subType="Food & Drink",
-                                     tooltip=["Use: Restores 436 mana over 18 sec."]))
+                                     tooltip=["Use: Restores 436 mana over 18 sec."]), powerMax=1200)
         self.assertEqual(a[0], "carry")
 
     def test_recipe_above_skill_goes_to_bank(self):
@@ -156,6 +163,79 @@ class RuleDecisions(unittest.TestCase):
     def test_lighter_armor_is_not_judged(self):
         self.assertIsNone(self.advise("HUNTER", item("Cloth Cap", type="Armor", subType="Cloth", equipSlot="INVTYPE_HEAD",
                                                      tooltip=["10 Armor"])))
+
+
+def food(name, amount, word="health"):
+    return item(name, type="Consumable", subType="Food & Drink",
+                tooltip=["Use: Restores %s %s over 18 sec." % (amount, word)])
+
+
+CANDY = food("Candy Cane", 72)
+MUTTON = food("Mutton Chop", 664)
+
+
+class PlainFood(unittest.TestCase):
+    """Issue #70: plain food and drink are judged by how much they restore, against the character's maximum."""
+
+    def advise_all(self, items, cls="HUNTER", level=29, **character):
+        lua = rules()
+        db, key = db_for(cls, [], level)
+        snap = db["characters"][key]["snapshot"]
+        snap["character"] = dict({"name": LONGEST_NAME, "classFile": cls, "level": level}, **character)
+        snap["bags"] = [{"bag": 0, "slots": 16, "free": 8, "items": list(items)}]
+        out = to_py(lua.globals().AICompanionRules.adviseAll(lua.table_from(db, recursive=True), key)[0]) or {}
+        return {k: (tuple(v) if isinstance(v, list) else (v[1], v[2], v[3])) for k, v in out.items()}
+
+    def test_food_far_too_weak_is_not_kept(self):
+        out = self.advise_all([CANDY, MUTTON], healthMax=1493)
+        self.assertNotEqual(out["Candy Cane"][0], "carry")
+        self.assertEqual(out["Candy Cane"][1], "Too weak: 72 of your 1493 health.")
+        self.assertEqual(out["Mutton Chop"][0], "carry")
+
+    def test_food_far_too_weak_is_not_kept_even_alone(self):
+        out = self.advise_all([CANDY], healthMax=1493)
+        self.assertEqual(out["Candy Cane"][:2], ("sell", "Too weak: 72 of your 1493 health."))
+
+    def test_strong_enough_food_with_nothing_better_is_kept(self):
+        out = self.advise_all([food("Bread", 600)], healthMax=1493)   # 40% of maximum health
+        self.assertEqual(out["Bread"][0], "carry")
+
+    def test_weaker_food_above_the_threshold_says_which_to_eat_first(self):
+        out = self.advise_all([food("Bread", 450), MUTTON], healthMax=1493)
+        self.assertEqual(out["Bread"][:2], ("carry", "Eat first: Mutton Chop heals more."))
+        self.assertEqual(out["Mutton Chop"][0], "carry")
+
+    def test_amount_with_a_thousands_separator_is_read_whole(self):
+        a = self.advise_all([food("Feast", "1,200")], healthMax=4000)
+        self.assertEqual(a["Feast"][0], "carry")
+
+    def test_no_maximum_health_means_no_advice(self):
+        out = self.advise_all([CANDY, MUTTON])
+        self.assertNotIn("Candy Cane", out)
+        self.assertNotIn("Mutton Chop", out)
+
+    def test_unreadable_amount_means_no_advice(self):
+        odd = item("Odd Snack", type="Consumable", subType="Food & Drink", tooltip=["Use: Restores health over time."])
+        self.assertNotIn("Odd Snack", self.advise_all([odd], healthMax=1493))
+
+    def test_drink_far_too_weak_is_not_kept(self):
+        out = self.advise_all([food("Weak Water", 60, "mana"), food("Good Water", 900, "mana")], cls="MAGE",
+                              powerMax=1500, powerType=[0, "MANA"])
+        self.assertEqual(out["Weak Water"][:2], ("sell", "Too weak: 60 of your 1500 mana."))
+        self.assertEqual(out["Good Water"][0], "carry")
+
+    def test_weaker_drink_above_the_threshold_says_which_to_drink_first(self):
+        out = self.advise_all([food("Water", 500, "mana"), food("Good Water", 900, "mana")], cls="MAGE",
+                              powerMax=1500, powerType=[0, "MANA"])
+        self.assertEqual(out["Water"][:2], ("carry", "Drink first: Good Water restores more."))
+
+    def test_drink_without_known_mana_gets_no_advice(self):
+        out = self.advise_all([food("Water", 60, "mana")], cls="DRUID", powerMax=100, powerType=[3, "ENERGY"])
+        self.assertNotIn("Water", out)
+
+    def test_mana_drink_for_a_class_without_mana_is_still_sold(self):
+        out = self.advise_all([food("Water", 436, "mana")], cls="WARRIOR", healthMax=1493)
+        self.assertEqual(out["Water"][0], "sell")
 
 
 def gear_db(level=30, equipment=(), bags=(), debuffs=(), cls="HUNTER"):

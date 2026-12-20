@@ -35,7 +35,7 @@ def world():
         "character": {
             "name": "Testchar", "realm": "Testrealm", "className": "Hunter", "class": "HUNTER",
             "race": "Dwarf", "faction": "Alliance", "sex": 2, "level": 20, "xp": 4100, "xpMax": 12300,
-            "money": 123456,
+            "money": 123456, "healthMax": 650, "powerMax": 600,
             "professions": [
                 {"name": "Leatherworking", "rank": 50, "max": 75, "skillLine": 165},
                 {"name": "Skinning", "rank": 60, "max": 75, "skillLine": 393},
