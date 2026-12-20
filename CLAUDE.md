@@ -9,7 +9,7 @@ This is the AI Companion add-on for **World of Warcraft: Forever** and the tools
 2. **No personal data in the repository.** No character names, account names or numbers, SavedVariables files, or plan files. `AddOns/AICompanion_Data/AICompanion_Data.lua` ships with empty tables.
 3. **Version in two places.** `## Version:` in `AddOns/AICompanion/AICompanion.toc` and `local VERSION` in `AICompanion.lua` must match. Bump both on every change to the add-on.
 4. **Tooltips stay short.** At most three added lines; advice text at most 48 characters.
-5. **Rules stay silent when unsure.** A rule in `AICompanion_Rules.lua` returns nothing unless the snapshot alone proves the advice. Rules are pure functions over the snapshot so they can be run outside the game.
+5. **Rules stay silent when unsure.** A rule in `AICompanion_Rules.lua` returns nothing unless the snapshot alone proves the advice. A category is never proof. Advice to keep, use or equip compares the item with the character (level, maximum health or mana, class, spec, equipped item, profession skill and known recipes) or with what else is carried. If the comparison cannot be made, the rule returns nothing. Rules are pure functions over the snapshot so they can be run outside the game.
 6. **Never snapshot at logout.** Character data is already unloaded at `PLAYER_LOGOUT`. Keep the `worldDataReady` guard.
 7. **`ReloadUI()` only directly from the player's own action:** a typed slash command or a click on one of the add-on's buttons. Never from a timer or an event; a timer may only show a reminder that asks the player to reload.
 8. **Auction queries** must set the quality filters or they return nothing, run one name at a time, and respect the throttle.

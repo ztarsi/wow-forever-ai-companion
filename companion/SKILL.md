@@ -249,11 +249,11 @@ Choose the action for **now**. "Needed at skill 55" while the character is at 39
 
 #### Built-in rules
 
-`AICompanion_Rules.lua` gives advice with no assistant involved, from the latest snapshot: unusable or weaker gear, bags, quest items, junk, food by class and by how much it restores against the character's maximum health or mana, crafting materials by profession (keep, bank, or mail to another of the player's characters), recipes, ammunition. The tooltip marks these with `rule` where your advice shows a date.
+`AICompanion_Rules.lua` gives advice with no assistant involved, from the latest snapshot. Every rule compares the item with the character or with what else is carried, never by its category alone: unusable or weaker gear, and gear whose stats or effects the class gets nothing from; ordinary bags (special bags are left alone); quest items for a quest still in the log; junk; food, drink, potions and bandages by how much they restore against the character's maximum health or mana, and by First Aid skill; elixirs and scrolls by class and level, and weapon imbues by the weapon worn; anything the character is too low to use; crafting materials by the recipes the character has learned (keep, bank, or mail to another of the player's characters); recipes; ammunition against the ranged weapon worn and the other ammunition carried; profession tools. The tooltip marks these with `rule` where your advice shows a date.
 
 - Worn pieces get one rule of their own: **Repair now** on a broken piece or one at a quarter durability or less.
 - Your `items` entry for an item always replaces the rule.
-- A rule stays silent when it cannot be sure. It knows item categories, not recipes, so it never says "Craft now" and never names a vendor or a quest. Those are yours to add.
+- A rule stays silent when it cannot be sure. It knows the names of learned recipes, not their ingredients, so it never says "Craft now" and never names a vendor. Those are yours to add.
 - Do not edit the rules file. If a rule is wrong for this player, write an `items` entry.
 
 ### Character goals
@@ -370,6 +370,7 @@ It needs Python with `lupa`. Deliver the page however the player prefers (a publ
 
 ## Changelog
 
+- 0.22.0 — No rule keeps an item for its category alone. Potions and bandages are compared with maximum health or mana, bandages with First Aid skill; imbue scrolls follow the weapon worn; elixirs and scrolls whose stat the class gets nothing from are sold; consumables above the character's level go to the bank; arrows with a gun worn (or bullets with a bow) go to the bank, weaker ammo is sold once 400 of a stronger kind are carried; gear with stats or effects the class cannot use is not kept; quivers and other special bags are left alone; materials are kept only when a learned recipe uses them (open the profession window once); quest items only for a quest in the log; tools only with their profession. `/reload` is enough (issue #71).
 - 0.21.2 — Plain food and drink are compared with the character's maximum health or mana: an item restoring less than a quarter of it is sold ("Too weak: 72 of your 1493 health."), and a weaker one is kept with "Eat first" or "Drink first" naming the stronger one. Silent when the amount or the maximum is unknown. `/reload` is enough (issue #70).
 - 0.21.1 — A step's `questDone` rule may name the quest ID (a number) instead of the title, so two parts of a chain with the same title are told apart; the panel and the dashboard read both. `/reload` is enough (issue #67).
 - Automatic updates — The AI's instructions now list each quest in the log with its ID, state (ready to hand in, objectives done, not finished, failed) and objective, and any finished quest with the same title by ID. The watcher refuses a plan with a step to pick up a quest already in the log, or with no hand-in step for a quest ready to hand in, and notes a step placed at the player's own position. Rule 14 says the same (issue #67).

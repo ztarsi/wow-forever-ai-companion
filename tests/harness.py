@@ -103,6 +103,8 @@ class Game:
         self.M.fire("PLAYER_ENTERING_WORLD", self.reloads == 0, self.reloads > 0)
         for event in ("BAG_UPDATE_DELAYED", "QUEST_LOG_UPDATE", "SPELLS_CHANGED"):
             self.M.fire(event)
+        if self.world.get("tradeSkill"):                 # a profession window is open: its recipes are captured
+            self.M.fire("TRADE_SKILL_LIST_UPDATE")
         self.advance(6)
         return self
 
