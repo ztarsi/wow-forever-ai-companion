@@ -50,8 +50,24 @@ else:
             entry["next"] = [dict(step, done={"questDone": "Old Errand"})]
         elif mode == "pickup":
             entry["next"] = [dict(step, done={"all": [{"level": 1}, {"questDone": "Wolf Hunt"}]})]
+        elif mode == "step":
+            wanted = json.load(open(os.path.join(home, "claude_step.json")))
+            loc = snap.get("location") or {}
+            for w in wanted:
+                if w.get("where") == "HERE":
+                    w["where"] = {"zone": loc.get("zone"), "x": loc.get("x"), "y": loc.get("y"), "label": "Here"}
+            entry["next"] = [dict(step, id="s-%d" % (n + 1), **w) for n, w in enumerate(wanted)]
         elif mode == "ghost_item":
             entry["items"] = {"Ghost Item": {"action": "carry", "tip": "Keep it."}}
+        elif mode == "wanted_item":
+            entry["items"] = {"Ghost Item": {"action": "carry", "tip": "Keep it."}}
+            entry["next"] = [dict(step, title="Buy the Ghost Item")]
+        elif mode == "quest_steps":
+            entry["next"] = [dict(step, id="s-1", done={"questDone": "Boar Trouble"}),
+                             dict(step, id="s-2", done={"all": [{"questDone": "Old Errand"}, {"questDone": "Boar Trouble"}]}),
+                             dict(step, id="s-3", done={"questDone": "Wolf Hunt"}),
+                             dict(step, id="s-5", done={"all": [{"level": 30}, {"questDone": "Boar Trouble"}]})]
+            entry["questing"] = [{"title": "Testvale", "steps": [dict(step, id="s-4", done={"questDone": "Boar Trouble"})]}]
     json.dump(plan, open("plans.json", "w"))
 if mode == "helper":
     open("aic_read_tmp.py", "w").write("print('helper')")
@@ -64,11 +80,15 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "nu
 
 def snapshot_lua(level=21, zone="Testvale", quests=(("101", "Boar Trouble", False),), talent=0,
                  bank="2026-11-01 10:00:00", free=10, questions=(), goals=None, taken="now",
-                 completed=None, others=()):
+                 completed=None, others=(), depth=None, later=(), pos=None):
     """completed: titles of finished quests (None: not captured). others: (name, takenAtText) of
-    more characters on the realm, each with a small snapshot of its own (issue #67)."""
-    q = ", ".join('{ questID = %s, title = "%s", complete = %s }' % (i, t, "true" if r else "false")
-                  for i, t, r in quests)
+    more characters on the realm, each with a small snapshot of its own (issue #67). depth: the
+    player's update depth setting ("full" or "quick"), None for not set. later: IDs of steps the
+    player put off with Do later. quests: (questID, title, ready to hand in[, objective text]).
+    pos: the player's (x, y) on the map, 0 to 100."""
+    q = ", ".join('{ questID = %s, title = "%s", complete = %s, readyForTurnIn = %s%s }' % (
+        x[0], x[1], "true" if x[2] else "false", "true" if x[2] else "false",
+        ', objectiveText = "%s"' % x[3] if len(x) > 3 else "") for x in quests)
     asks = ", ".join('{ character = "Testchar@Testrealm", text = "%s" }' % t for t in questions)
     done = "" if completed is None else "\n      completedQuests = { count = %d, quests = { %s } }," % (
         len(completed), ", ".join('{ id = %d, title = "%s" }' % (900 + n, t) for n, t in enumerate(completed)))
@@ -76,14 +96,17 @@ def snapshot_lua(level=21, zone="Testvale", quests=(("101", "Boar Trouble", Fals
     ["%s@Testrealm"] = { snapshot = { takenAtText = "%s", character = { name = "%s", level = 30 },
       location = { zone = "Otherdale" }, quests = { { questID = 7, title = "%s Errand" } } } },""" % (n, t, n, n)
                    for n, t in others)
-    return """AICompanionDB = {
+    setting = "" if depth is None else '\n  updateDepth = "%s",' % depth
+    put_off = "".join('\n    later = { %s },' % ", ".join('["%s"] = { title = "A step", atText = "x" }' % i for i in later)) \
+        if later else ""
+    return """AICompanionDB = {%s
   questions = { %s },
   characters = {%s ["Testchar@Testrealm"] = {
-    bank = { seenAtText = "%s" },%s
+    bank = { seenAtText = "%s" },%s%s
     snapshot = {
       takenAtText = "%s",%s
       character = { name = "Testchar", level = %d, unspentTalentPoints = %d },
-      location = { zone = "%s" },
+      location = { zone = "%s"%s },
       quests = { %s },
       bags = { { bag = 0, free = %d, slots = 16 } },
       equipment = { { slotName = "Chest", name = "Worn Vest", durability = 50, durabilityMax = 50 } },
@@ -91,7 +114,8 @@ def snapshot_lua(level=21, zone="Testvale", quests=(("101", "Boar Trouble", Fals
     },
   } },
 }
-""" % (asks, more, bank, goals_lua(goals), taken, done, level, talent, zone, q, free)
+""" % (setting, asks, more, bank, goals_lua(goals), put_off, taken, done, level, talent, zone,
+       "" if pos is None else ", x = %s, y = %s" % pos, q, free)
 
 
 def goals_lua(goals):
@@ -521,8 +545,17 @@ class Reconciliation(AutoTest):
     def test_a_plan_not_based_on_the_newest_save_is_refused(self):
         self.assert_refused(self.run_once("stale_basedon"), "basedOn")
 
-    def test_a_step_for_a_quest_already_done_is_refused(self):
-        self.assert_refused(self.run_once("done_step", completed=["Old Errand"]), "Old Errand")
+    def test_a_step_for_a_quest_already_done_is_removed(self):
+        """The watcher tidies it itself rather than paying for another run (issue #67)."""
+        notes = self.run_once("done_step", completed=["Old Errand"])
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        self.assertTrue(os.path.exists(self.cfg().data_lua))
+        self.assertNotIn("next", self.read_plan()["characters"]["Testchar"])
+        self.assertIn("Tidied: 1 old quest step", notes[0][1])
+
+    def test_a_put_off_step_for_a_quest_already_done_is_refused(self):
+        """A Do later step is the player's: the watcher does not remove it, and the AI should have."""
+        self.assert_refused(self.run_once("done_step", completed=["Old Errand"], later=["s-1"]), "Old Errand")
 
     def test_without_the_completed_list_a_quest_step_is_only_noted(self):
         notes = self.run_once("done_step")
@@ -537,10 +570,120 @@ class Reconciliation(AutoTest):
         self.assertIn("Check:", notes[0][1])
         self.assertIn("Wolf Hunt", notes[0][1])
 
-    def test_an_item_note_for_an_item_not_owned_is_noted(self):
+    def test_an_item_note_for_an_item_not_owned_is_removed(self):
         notes = self.run_once("ghost_item")
         self.assertTrue(self.store().runs()[-1]["ok"])
-        self.assertIn("Ghost Item", notes[0][1])
+        self.assertNotIn("items", self.read_plan()["characters"]["Testchar"])
+        self.assertIn("1 item note", notes[0][1])
+        self.assertNotIn("Check:", notes[0][1])
+
+    def test_an_item_the_plan_still_wants_keeps_its_note(self):
+        """A step asks for it: the note may be for buying it, so it stays and is only noted."""
+        notes = self.run_once("wanted_item")
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        self.assertIn("Ghost Item", self.read_plan()["characters"]["Testchar"]["items"])
+        self.assertIn("Check:", notes[0][1])
+        self.assertNotIn("Tidied", notes[0][1])
+
+    def test_steps_for_finished_or_dropped_quests_are_removed(self):
+        """Issue #67: the watcher, not the AI, removes steps that wait only for quests the player
+        no longer has: finished (in the completed list) or gone from the quest log."""
+        self.mode("quest_steps")
+        self.write()
+        self.decide()
+        self.write(level=22, quests=(), completed=["Old Errand"])
+        notes = []
+        core.decide(self.cfg(), "now", notify=lambda *a: notes.append(a), out=lambda *a: None)
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        plan = self.read_plan()["characters"]["Testchar"]
+        self.assertEqual([s["id"] for s in plan["next"]], ["s-3", "s-5"],
+                         "a quest never seen may be one to pick up; a step that waits for more stays")
+        self.assertNotIn("questing", plan, "a group with no steps left goes too")
+        self.assertIn("Tidied: 3 old quest steps", notes[0][1])
+        self.assertIn("Wolf Hunt", notes[0][1])
+        self.assertEqual(self.store().runs()[-1]["tidied"], {"steps": 3, "items": 0})
+
+    def test_a_put_off_step_is_not_tidied(self):
+        self.mode("quest_steps")
+        self.write(later=["s-1"])
+        self.decide()
+        self.write(level=22, quests=(), completed=["Old Errand"], later=["s-1"])
+        core.decide(self.cfg(), "now", notify=lambda *a: None, out=lambda *a: None)
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        self.assertIn("s-1", [s["id"] for s in self.read_plan()["characters"]["Testchar"]["next"]])
+
+    # A real run told the player to "talk to the quest giver" for a delivery quest already in the
+    # log and ready to hand in, at the player's own position (issue #67, 18 Dec).
+    DELIVERY = (("102", "Into the Hills", True, "Travel to Bram on the border."),)
+
+    def run_with_steps(self, steps, **snapshot):
+        with open(os.path.join(self.home, "claude_step.json"), "w") as f:
+            json.dump(steps, f)
+        return self.run_once("step", **snapshot)
+
+    def test_the_prompt_lists_each_quest_with_its_state(self):
+        self.run_with_steps([{"title": "Hand in Into the Hills to Bram"}], quests=self.DELIVERY + (
+            ("103", "Wolf Hunt", False, "Kill 8 wolves."),), completed=["Into the Hills", "Old Errand"])
+        prompt = self.prompt()
+        self.assertIn('Quest 102 "Into the Hills": in your log, ready to hand in. Objective: Travel to Bram on the border.',
+                      prompt)
+        self.assertIn('Quest 103 "Wolf Hunt": in your log, not finished. Objective: Kill 8 wolves.', prompt)
+        self.assertIn('quest 900 with the same title is already done', prompt, "same titles told apart by quest ID")
+        self.assertNotIn("Old Errand", prompt.split("Do this:")[1].split("Treat snapshots")[0],
+                         "only finished quests that share a title with one in the log")
+        self.assertIn("never a step to pick it up", prompt)
+        self.assertIn("the step is the hand-in", prompt)
+        self.assertIn("the player's own position", prompt)
+
+    def test_a_step_to_pick_up_a_quest_already_in_the_log_is_refused(self):
+        notes = self.run_with_steps([
+            {"title": "Into the Hills is a level 27 quest from here",
+             "detail": "No objective in your log yet, so talk to the quest giver and read what it asks.",
+             "done": {"questDone": "Into the Hills"}},
+            {"title": "Hand in Into the Hills to Bram", "done": {"questDone": "Into the Hills"}}],
+            quests=self.DELIVERY, completed=["Into the Hills"])
+        self.assert_refused(notes, "Into the Hills", "already in the quest log")
+
+    def test_a_quest_ready_to_hand_in_needs_a_hand_in_step(self):
+        notes = self.run_with_steps([{"title": "Into the Hills: look around", "done": {"questDone": "Into the Hills"}}],
+                                    quests=self.DELIVERY)
+        self.assert_refused(notes, "Into the Hills", "ready to hand in")
+
+    def test_a_hand_in_step_for_a_ready_quest_is_published(self):
+        notes = self.run_with_steps([{"title": "Hand in Into the Hills to Bram, Hillside 30.1, 40.2",
+                                      "done": {"questDone": "Into the Hills"}}],
+                                    quests=self.DELIVERY, completed=["Into the Hills"])
+        self.assertTrue(self.store().runs()[-1]["ok"], notes)
+        self.assertNotIn("Check:", notes[0][1])
+
+    def test_picking_up_another_quest_beside_one_in_the_log_is_fine(self):
+        notes = self.run_with_steps([{"title": "Hand in Into the Hills, then pick up Wolf Hunt from Bram",
+                                      "done": {"questDone": "Into the Hills"}}], quests=self.DELIVERY)
+        self.assertTrue(self.store().runs()[-1]["ok"], notes)
+
+    def test_a_quest_step_at_the_players_own_position_is_noted(self):
+        notes = self.run_with_steps([{"title": "Hand in Into the Hills to Bram", "where": "HERE",
+                                      "done": {"questDone": "Into the Hills"}}],
+                                    quests=self.DELIVERY, pos=(41.2, 60.5))
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        self.assertIn("Check:", notes[0][1])
+        self.assertIn("your own position", notes[0][1])
+
+    def test_a_done_rule_may_name_the_quest_id(self):
+        """Two quests of a chain can share a title; the ID tells them apart."""
+        notes = self.run_with_steps([{"title": "Hand in Into the Hills to Bram", "done": {"questDone": 102}}],
+                                    quests=self.DELIVERY, completed=["Into the Hills"])
+        self.assertTrue(self.store().runs()[-1]["ok"], notes)
+        self.assertEqual(self.read_plan()["characters"]["Testchar"]["next"][0]["done"], {"questDone": 102})
+        self.assertNotIn("Check:", notes[0][1])
+
+    def test_a_step_for_a_finished_quest_id_is_removed(self):
+        notes = self.run_with_steps([{"title": "Hand in the first part", "done": {"questDone": 900}},
+                                     {"title": "Hand in Into the Hills to Bram", "done": {"questDone": 102}}],
+                                    quests=self.DELIVERY, completed=["Into the Hills"])
+        self.assertTrue(self.store().runs()[-1]["ok"], notes)
+        self.assertEqual([s["id"] for s in self.read_plan()["characters"]["Testchar"]["next"]], ["s-2"])
+        self.assertIn("Tidied: 1 old quest step", notes[0][1])
 
     def test_the_next_run_hears_why_the_last_was_refused(self):
         self.config_update(min_gap_hours=0)
@@ -592,6 +735,112 @@ class Reconciliation(AutoTest):
         config.update(values)
         with open(p, "w") as f:
             json.dump(config, f)
+
+
+class UpdateDepth(AutoTest):
+    """Issue #67: the player chooses full updates (the default: the whole plan against the newest
+    save) or quick ones (only what changed, with a smaller turn limit). A quick update marks the
+    plan partly checked until the next full update."""
+
+    plan, run_once, prompt, saw = Reconciliation.plan, Reconciliation.run_once, Reconciliation.prompt, Reconciliation.saw
+    read_plan, config_update = Reconciliation.read_plan, Reconciliation.config_update
+
+    def quick_run(self, mode="update", **snapshot):
+        """A baseline, then nearly full bags, with quick updates chosen; returns the notifications."""
+        self.mode(mode)
+        self.write(depth="quick", **snapshot)
+        self.decide()
+        self.write(depth="quick", free=2, **snapshot)
+        notes = []
+        core.decide(self.cfg(), "now", notify=lambda *a: notes.append(a), out=lambda *a: None)
+        return notes
+
+    def today(self):
+        return datetime.date.today().isoformat()
+
+    def test_the_depth_comes_from_the_save_and_is_full_by_default(self):
+        self.write()
+        cfg = self.cfg()
+        self.assertEqual(core.depth_of(cfg, core.load_db(cfg.saved_variables)), "full")
+        self.write(depth="quick")
+        self.assertEqual(core.depth_of(cfg, core.load_db(cfg.saved_variables)), "quick")
+        self.config_update(update_depth="full")
+        cfg = self.cfg()
+        self.assertEqual(core.depth_of(cfg, core.load_db(cfg.saved_variables)), "full",
+                         "a setting in config.json wins")
+
+    def test_a_quick_update_rewrites_only_what_changed(self):
+        self.plan({"Testchar": {"headline": "Old.", "basedOn": {"zone": "Testvale", "snapshot": "earlier"}},
+                   "Alt": {"headline": "Old.", "basedOn": {"zone": "Otherdale", "snapshot": "last week"}}})
+        notes = self.quick_run("skip_quest", others=[("Alt", "yesterday")])
+        rec = self.store().runs()[-1]
+        self.assertTrue(rec["ok"], rec)
+        self.assertEqual(rec["depth"], "quick")
+        self.assertTrue(os.path.exists(self.cfg().data_lua))
+        prompt = self.prompt()
+        self.assertIn("Update only the affected parts", prompt)
+        self.assertIn("quick update: bags", prompt)
+        self.assertNotIn("Bring each of these characters fully up to date", prompt)
+        args = self.claude_args()["args"]
+        self.assertEqual(args[args.index("--max-turns") + 1], "15")
+        self.assertEqual(set(self.saw()["characters"]), {"Testchar@Testrealm"},
+                         "out-of-date characters wait for a full update")
+        excerpt = prompt.split("```json")[1]
+        self.assertIn('"bags"', excerpt)
+        self.assertNotIn('"skills"', excerpt, "only the parts the change needs")
+        plan = self.read_plan()["characters"]
+        self.assertEqual(plan["Testchar"]["checked"]["depth"], "quick")
+        self.assertEqual(plan["Testchar"]["checked"]["covered"], ["bags"])
+        self.assertTrue(plan["Testchar"]["checked"]["at"].startswith(self.today()))
+        self.assertNotIn("fullAt", plan["Testchar"]["checked"], "no full update yet")
+        self.assertNotIn("checked", plan["Alt"])
+        self.assertIn("Quick update", notes[0][1])
+        self.assertNotIn("Still out of date", notes[0][1])
+
+    def test_a_full_update_clears_the_mark_and_the_next_quick_one_names_it(self):
+        self.config_update(min_gap_hours=0)
+        self.plan({"Testchar": {"headline": "Old.", "basedOn": {"zone": "Testvale", "snapshot": "earlier"}}})
+        self.quick_run()
+        self.write(level=23, free=2)                     # full again: the setting is not in the save
+        self.decide()
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        self.assertEqual(self.store().runs()[-1]["depth"], "full")
+        self.assertNotIn("checked", self.read_plan()["characters"]["Testchar"])
+        self.assertEqual(self.store().load("full_updates.json", {}), {"Testchar@Testrealm": self.today()})
+        self.write(level=24, free=2, depth="quick")
+        self.decide()
+        self.assertTrue(self.store().runs()[-1]["ok"])
+        checked = self.read_plan()["characters"]["Testchar"]["checked"]
+        self.assertEqual(checked["covered"], ["quests", "gear", "talents", "goals"])
+        self.assertEqual(checked["fullAt"], self.today())
+
+    def test_quick_updates_add_up_until_everything_is_checked(self):
+        self.config_update(min_gap_hours=0)
+        self.plan({"Testchar": {"headline": "Old.", "basedOn": {"zone": "Testvale", "snapshot": "earlier"}}})
+        self.quick_run()
+        self.write(depth="quick", free=2, level=22)
+        self.decide()
+        self.assertEqual(self.read_plan()["characters"]["Testchar"]["checked"]["covered"],
+                         ["quests", "gear", "bags", "talents", "goals"])
+
+    def test_a_quick_update_still_checks_the_quests_it_covers(self):
+        self.plan({"Testchar": {"headline": "Old.", "basedOn": {"zone": "Testvale", "snapshot": "earlier"}}})
+        notes = self.run_once("skip_quest", depth="quick")
+        rec = self.store().runs()[-1]
+        self.assertEqual(rec.get("outcome"), "refused")
+        self.assertIn("Boar Trouble", notes[0][1])
+
+    def test_a_character_without_a_plan_gets_a_full_look_even_in_quick_mode(self):
+        self.quick_run()
+        self.assertNotIn("checked", self.read_plan()["characters"]["Testchar"])
+        self.assertIn("Bring each of these characters fully up to date", self.prompt())
+
+    def test_a_partly_checked_plan_comes_along_in_the_next_full_update(self):
+        self.plan({"Alt": {"headline": "Old.", "basedOn": {"zone": "Otherdale", "snapshot": "yesterday"},
+                           "checked": {"depth": "quick", "covered": ["bags"], "at": "2026-12-15 10:00"}}})
+        self.run_once(others=[("Alt", "yesterday")])
+        self.assertIn("Alt@Testrealm", self.saw()["characters"], "its plan was only partly checked")
+        self.assertNotIn("checked", self.read_plan()["characters"]["Alt"])
 
 
 class Usage(AutoTest):
