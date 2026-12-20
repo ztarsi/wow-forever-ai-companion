@@ -35,6 +35,8 @@ local CLOTH_ONLY = { MAGE = true, PRIEST = true, WARLOCK = true }
 local WEAPON_DPS_CLASSES = { WARRIOR = true, ROGUE = true, HUNTER = true, PALADIN = true }
 local ARMOR_KINDS = { Cloth = 1, Leather = 2, Mail = 3, Plate = 4 }
 local KEEP_FOOD = 20
+-- Plain food or drink restoring less than this share of the character's maximum health or mana is not worth carrying.
+local WEAK_FOOD = 0.25
 local TIGHT_BAGS = 6
 
 local function list(t) return type(t) == "table" and t or {} end
@@ -153,6 +155,25 @@ function R.context(db, charKey)
                 f.count = f.count + (tonumber(it.count) or 1)
                 f.stat, f.amount, f.wanted = stat, tonumber(amount) or 0, stat ~= nil and wanted[stat] == true
                 ctx.foods[it.name] = f
+            end
+        end
+    end
+    -- Plain food and drink: how much each restores, against the character's maximum (issue #70)
+    local num = function(v) v = tonumber(v); return v and v > 0 and v or nil end
+    ctx.healthMax = num(c.healthMax)
+    local pt = c.powerType
+    local token = type(pt) == "table" and pt[2] or nil
+    local ptype = type(pt) == "table" and pt[1] or pt
+    if token == "MANA" or (token == nil and tonumber(ptype) == 0) then ctx.manaMax = num(c.powerMax) end
+    ctx.plain = { health = {}, mana = {} }
+    for _, b in ipairs(list(s.bags)) do
+        for _, it in ipairs(list(type(b) == "table" and b.items)) do
+            if type(it) == "table" and it.name and it.subType == "Food & Drink" and not tipHas(it, "well fed") then
+                for kind in pairs(ctx.plain) do
+                    local n = tipFind(it, "[Rr]estores ([%d,]+) " .. kind)
+                    n = n and tonumber((n:gsub(",", "")))
+                    if n then ctx.plain[kind][it.name] = n end
+                end
             end
         end
     end
@@ -298,10 +319,29 @@ local function gearRule(ctx, item)
     return nil
 end
 
+-- Plain food or drink against the character's maximum health or mana, and against the best one carried.
+-- Silent when the amount or the maximum is unknown.
+local function restoreRule(ctx, item, kind, max, verb, otherwise, rule)
+    local n = ctx.plain[kind][item.name]
+    if not n or not max then return nil end
+    if n < max * WEAK_FOOD then return dispose(ctx, item, "Too weak: " .. n .. " of your " .. max .. " " .. kind .. ".") end
+    local best, most = nil, n
+    for name, m in pairs(ctx.plain[kind]) do
+        if m > most or (best and m == most and name < best) then best, most = name, m end
+    end
+    if best then
+        local more = kind == "health" and " heals more." or " restores more."
+        local text = verb .. " first: " .. best .. more
+        if #text > MAX_NOTE then text = verb .. " first: you carry a stronger one." end
+        return "carry", text, rule
+    end
+    return "carry", otherwise, rule
+end
+
 local function foodRule(ctx, item)
     if tipHas(item, "mana") and not tipHas(item, "health") then
         if NO_MANA[ctx.class or ""] then return dispose(ctx, item, "Mana drink; your class has no mana.") end
-        return "carry", "Restores mana between fights.", "drink"
+        return restoreRule(ctx, item, "mana", ctx.manaMax, "Drink", "Restores mana between fights.", "drink")
     end
     local f = ctx.foods[item.name]
     if f then
@@ -322,7 +362,7 @@ local function foodRule(ctx, item)
     end
     if tipHas(item, "health") then
         if ctx.bestFood and ctx.wantedFoodCount >= 5 then return dispose(ctx, item, "No buff; you carry better food.") end
-        return "carry", "Plain food. Eat between fights.", "food"
+        return restoreRule(ctx, item, "health", ctx.healthMax, "Eat", "Plain food. Eat between fights.", "food")
     end
     return nil
 end

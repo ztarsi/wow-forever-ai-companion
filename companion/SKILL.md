@@ -249,7 +249,7 @@ Choose the action for **now**. "Needed at skill 55" while the character is at 39
 
 #### Built-in rules
 
-`AICompanion_Rules.lua` gives advice with no assistant involved, from the latest snapshot: unusable or weaker gear, bags, quest items, junk, food by class, crafting materials by profession (keep, bank, or mail to another of the player's characters), recipes, ammunition. The tooltip marks these with `rule` where your advice shows a date.
+`AICompanion_Rules.lua` gives advice with no assistant involved, from the latest snapshot: unusable or weaker gear, bags, quest items, junk, food by class and by how much it restores against the character's maximum health or mana, crafting materials by profession (keep, bank, or mail to another of the player's characters), recipes, ammunition. The tooltip marks these with `rule` where your advice shows a date.
 
 - Worn pieces get one rule of their own: **Repair now** on a broken piece or one at a quarter durability or less.
 - Your `items` entry for an item always replaces the rule.
@@ -370,6 +370,7 @@ It needs Python with `lupa`. Deliver the page however the player prefers (a publ
 
 ## Changelog
 
+- 0.21.2 — Plain food and drink are compared with the character's maximum health or mana: an item restoring less than a quarter of it is sold ("Too weak: 72 of your 1493 health."), and a weaker one is kept with "Eat first" or "Drink first" naming the stronger one. Silent when the amount or the maximum is unknown. `/reload` is enough (issue #70).
 - 0.21.1 — A step's `questDone` rule may name the quest ID (a number) instead of the title, so two parts of a chain with the same title are told apart; the panel and the dashboard read both. `/reload` is enough (issue #67).
 - Automatic updates — The AI's instructions now list each quest in the log with its ID, state (ready to hand in, objectives done, not finished, failed) and objective, and any finished quest with the same title by ID. The watcher refuses a plan with a step to pick up a quest already in the log, or with no hand-in step for a quest ready to hand in, and notes a step placed at the player's own position. Rule 14 says the same (issue #67).
 - 0.21.0 — A Settings window (Settings button on the panel, or `/aic settings`) lets the player choose how much each automatic update checks: Full (default) or Quick. `/aic updates full|quick` does the same. After a quick update the panel shows an orange "Partly checked" banner, greys open steps in areas it did not check, and the footer says "partly checked". `/reload` is enough (issue #67).

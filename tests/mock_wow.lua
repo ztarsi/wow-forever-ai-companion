@@ -523,6 +523,9 @@ function UnitRace(unit) if unit == "player" then return C.race, C.race end end
 function UnitFactionGroup(unit) if unit == "player" then return C.faction, C.faction end end
 function UnitSex(unit) if unit == "player" then return C.sex end end
 function UnitLevel(unit) if unit == "player" then return C.level end end
+function UnitHealthMax(unit) if unit == "player" then return C.healthMax end end
+function UnitPowerMax(unit) if unit == "player" then return C.powerMax end end
+function UnitPowerType(unit) if unit == "player" and C.powerMax then return 0, "MANA" end end
 function UnitXP() return C.xp or 0 end
 function UnitXPMax() return C.xpMax or 1000 end
 function GetXPExhaustion() return C.rested end
