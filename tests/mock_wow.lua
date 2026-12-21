@@ -353,6 +353,60 @@ end
 
 function InCombatLockdown() return W.inCombat == true end
 
+-- Macros (issue #74). W.macros = { account = { {name, icon, body} }, character = { ... } }. As in the
+-- game, general (account) macros take indices 1 to 120 and character macros 121 onwards, each list
+-- sorted by name, so indices shift when a macro is created. The game refuses changes in combat.
+W.macros = W.macros or { account = {}, character = {} }
+W.macros.account, W.macros.character = W.macros.account or {}, W.macros.character or {}
+if not W.noMacroConsts then
+    Constants = Constants or {}
+    Constants.MacroConsts = { MAX_ACCOUNT_MACROS = 120, MAX_CHARACTER_MACROS = 30 }
+end
+local MAX_ACCOUNT_MACROS, MAX_CHARACTER_MACROS = 120, 30
+local function macroAt(i)
+    if type(i) ~= "number" then return nil end
+    if i > MAX_ACCOUNT_MACROS then return W.macros.character[i - MAX_ACCOUNT_MACROS], W.macros.character, i - MAX_ACCOUNT_MACROS end
+    return W.macros.account[i], W.macros.account, i
+end
+local function sortMacros(t) table.sort(t, function(a, b) return a.name < b.name end) end
+local function macroCombat(fn)
+    if W.inCombat then violation(fn .. " in combat; the game refuses it") error("Cannot change macros in combat") end
+end
+function GetNumMacros() return #W.macros.account, #W.macros.character end
+function GetMacroInfo(i) local m = macroAt(i) if m then return m.name, m.icon, m.body end end
+function GetMacroIndexByName(name)
+    for i, m in ipairs(W.macros.account) do if m.name == name then return i end end
+    for i, m in ipairs(W.macros.character) do if m.name == name then return MAX_ACCOUNT_MACROS + i end end
+    return 0
+end
+function CreateMacro(name, icon, body, perCharacter)
+    macroCombat("CreateMacro")
+    local t, max = perCharacter and W.macros.character or W.macros.account, perCharacter and MAX_CHARACTER_MACROS or MAX_ACCOUNT_MACROS
+    if #t >= max then error("Too many macros") end
+    if type(name) ~= "string" or #name > 16 then error("bad macro name") end
+    if type(body) == "string" and #body > 255 then error("macro body too long") end
+    local m = { name = name, icon = icon, body = body or "" }
+    t[#t + 1] = m
+    sortMacros(t)
+    for i, x in ipairs(t) do if x == m then return (perCharacter and MAX_ACCOUNT_MACROS or 0) + i end end
+end
+function EditMacro(i, name, icon, body)
+    macroCombat("EditMacro")
+    local m, t = macroAt(i)
+    if not m then error("no macro " .. tostring(i)) end
+    if type(body) == "string" and #body > 255 then error("macro body too long") end
+    if name then m.name = name end
+    if icon then m.icon = icon end
+    if body then m.body = body end
+    sortMacros(t)
+    return GetMacroIndexByName(m.name)
+end
+function DeleteMacro(i)
+    macroCombat("DeleteMacro")
+    local m, t, k = macroAt(i)
+    if m then table.remove(t, k) end
+end
+
 -- Key bindings. The harness registers each <Binding> of an add-on's Bindings.xml; W.bindings maps a
 -- binding name to the key the player chose in the Key Bindings screen.
 M.bindings = {}

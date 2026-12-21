@@ -523,6 +523,13 @@ function Panel.model(plans, firstName, store, ticks, adviceFor, ruleFor)
     if m.hasPlan then
         -- the bags note and what the companion cannot see yet close the Do next tab
         local t = m.sections.next
+        local macros = {}   -- issue #74: the plan's macros, installed with /aic macros
+        for _, mc in ipairs(list(plan.macros)) do
+            if type(mc) == "table" and type(mc.name) == "string" then macros[#macros + 1] = mc.name end
+        end
+        if #macros > 0 then
+            t[#t + 1] = { kind = "text", title = ("Macros: %s. Type /aic macros to install or update them."):format(table.concat(macros, ", ")) }
+        end
         if m.bagsNote then
             t[#t + 1] = { kind = "heading", title = "Bags" }
             t[#t + 1] = { kind = "text", title = m.bagsNote }
