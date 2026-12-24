@@ -5,7 +5,7 @@
 
 local ADDON_NAME, ns = ...
 ns = type(ns) == "table" and ns or {}
-local VERSION = "0.22.0"
+local VERSION = "0.23.0"
 local PREFIX = "|cff66ccffAI Companion|r: "
 
 local DB            -- AICompanionDB once loaded
@@ -711,6 +711,36 @@ local function scanQuestWatches()
     return out
 end
 
+-- Macros (issue #74): the character's macro names and free slots, so the companion plans only
+-- macros that fit. General macros are only counted.
+local MACRO_PREFIX, MACRO_ICON = "AIC ", 134400   -- 134400: the question-mark icon, which shows the spell's own
+local function macroLimits()
+    local mc = type(Constants) == "table" and type(Constants.MacroConsts) == "table" and Constants.MacroConsts or {}
+    return tonumber(mc.MAX_ACCOUNT_MACROS) or 120, tonumber(mc.MAX_CHARACTER_MACROS) or 30
+end
+local function macroCounts()
+    local a, c = try(GetNumMacros)
+    return (type(a) == "number" and not isSecret(a)) and a or 0, (type(c) == "number" and not isSecret(c)) and c or 0
+end
+local function macroInfo(i)
+    local name, _, body = try(GetMacroInfo, i)
+    if type(name) == "string" and not isSecret(name) then
+        return name, (type(body) == "string" and not isSecret(body)) and body or nil
+    end
+end
+
+local function scanMacros()
+    if type(GetNumMacros) ~= "function" then return nil end
+    local maxAccount, maxChar = macroLimits()
+    local numAccount, numChar = macroCounts()
+    local names = {}
+    for i = maxAccount + 1, maxAccount + numChar do
+        local name = macroInfo(i)
+        if name then names[#names + 1] = name end
+    end
+    return { character = names, freeCharacterSlots = math.max(0, maxChar - numChar), general = numAccount }
+end
+
 local SECTIONS = {
     { "client", scanClient },
     { "character", scanCharacter },
@@ -730,6 +760,7 @@ local SECTIONS = {
     { "reputation", scanReputation },
     { "auras", scanAuras },
     { "auctionator", function() return scanAuctionator() end },
+    { "macros", scanMacros },
 }
 
 local function charStore()
@@ -2283,6 +2314,113 @@ local function showGoals()
 end
 
 -------------------------------------------------------------------------------
+-- /aic macros (issue #74): installs the plan's macros as character macros named "AIC ...". It
+-- changes only those, never in combat (the game refuses), and never a macro the player made.
+-------------------------------------------------------------------------------
+
+local MACRO_COMMANDS = { cast = true, use = true, castsequence = true, startattack = true, stopattack = true,
+    petattack = true, petfollow = true, petpassive = true, petdefensive = true, cleartarget = true, focus = true,
+    stopmacro = true, stopcasting = true, dismount = true, equip = true }
+
+-- The macro's text when it is one gen_data.py would write; nil and the reason otherwise.
+local function macroBody(m)
+    if type(m) ~= "table" or type(m.name) ~= "string" or m.name:sub(1, #MACRO_PREFIX) ~= MACRO_PREFIX or #m.name > 16 then
+        return nil, "not an AIC macro"
+    end
+    if type(m.lines) ~= "table" or #m.lines == 0 then return nil, "it has no lines" end
+    for _, line in ipairs(m.lines) do
+        if type(line) ~= "string" or line:find("|", 1, true) then return nil, "a line is not plain text" end
+        local word = (line:match("^%s*(%S+)") or ""):lower()
+        local cmd = word:match("^/(.+)")
+        if not (word == "#showtooltip" or (cmd and (MACRO_COMMANDS[cmd] or cmd:sub(1, 6) == "target"))) then
+            return nil, "the line " .. line .. " is not allowed"
+        end
+    end
+    local body = table.concat(m.lines, "\n")
+    if #body > 255 then return nil, "it is longer than 255 characters" end
+    return body
+end
+
+local function planMacros()
+    local plans = type(AICompanionPlans) == "table" and type(AICompanionPlans.characters) == "table" and AICompanionPlans.characters
+    local p = plans and plans[(charKey or ""):match("^[^@]+") or ""]
+    return type(p) == "table" and type(p.macros) == "table" and p.macros or {}
+end
+
+local function trimmed(s) return type(s) == "string" and (s:gsub("^%s+", ""):gsub("%s+$", "")) or nil end
+
+local function installMacros()
+    if try(InCombatLockdown) then
+        say("can't change macros in combat. Type /aic macros again once you are out of combat.")
+        return
+    end
+    local wanted = planMacros()
+    if #wanted == 0 then say("your plan has no macros for this character yet.") return end
+    if type(CreateMacro) ~= "function" or type(GetMacroIndexByName) ~= "function" then
+        say("this game client does not let add-ons create macros.")
+        return
+    end
+    local maxAccount, maxChar = macroLimits()
+    local created, full = 0, {}
+    for _, m in ipairs(wanted) do
+        local body, why = macroBody(m)
+        local name = type(m) == "table" and type(m.name) == "string" and m.name or "?"
+        local reason = type(m) == "table" and type(m.why) == "string" and (": " .. m.why) or ""
+        local index = body and tonumber(try(GetMacroIndexByName, name)) or 0
+        if not body then
+            say(("skipped %s: %s."):format(name, why))
+        elseif index > maxAccount then
+            local _, have = macroInfo(index)
+            if trimmed(have) == trimmed(body) then
+                say(name .. " is already up to date.")
+            elseif pcall(EditMacro, index, nil, nil, body) and trimmed(select(2, macroInfo(try(GetMacroIndexByName, name)))) == trimmed(body) then
+                say("updated " .. name .. reason)
+            else
+                say("could not update " .. name .. ".")
+            end
+        elseif index > 0 then
+            say(("skipped %s: a general macro (for all characters) already has this name."):format(name))
+        else
+            local _, numChar = macroCounts()
+            if numChar >= maxChar then
+                full[#full + 1] = name
+            elseif pcall(CreateMacro, name, MACRO_ICON, body, true) and (tonumber(try(GetMacroIndexByName, name)) or 0) > maxAccount then
+                created = created + 1
+                say("created " .. name .. reason)
+            else
+                say("could not create " .. name .. ".")
+            end
+        end
+    end
+    if #full > 0 then
+        say(("no free character macro slot for %s. Delete one of your character macros in /macro, then type /aic macros again.")
+            :format(table.concat(full, ", ")))
+    end
+    if created > 0 then
+        say("to use them, type /macro, open the character tab and drag them onto your action bars.")
+    end
+end
+
+local function removeMacros()
+    if try(InCombatLockdown) then
+        say("can't change macros in combat. Type /aic macros remove again once you are out of combat.")
+        return
+    end
+    if type(DeleteMacro) ~= "function" then say("this game client does not let add-ons remove macros.") return end
+    local maxAccount = macroLimits()
+    local _, numChar = macroCounts()
+    local removed = {}
+    for i = maxAccount + numChar, maxAccount + 1, -1 do
+        local name = macroInfo(i)
+        if name and name:sub(1, #MACRO_PREFIX) == MACRO_PREFIX and pcall(DeleteMacro, i) then
+            table.insert(removed, 1, name)
+        end
+    end
+    if #removed == 0 then say("no AIC macros to remove.")
+    else say(("removed %d macros: %s."):format(#removed, table.concat(removed, ", "))) end
+end
+
+-------------------------------------------------------------------------------
 -- Settings (issue #67): how much each automatic update checks. The add-on only stores the choice
 -- (DB.updateDepth, "full" or "quick"); the companion reads it from the saved data at the next save.
 -------------------------------------------------------------------------------
@@ -2479,6 +2617,8 @@ local function handleSlash(msg)
         end
     elseif cmd == "settings" then
         showSettings()
+    elseif cmd == "macros" then
+        if rest:lower() == "remove" then removeMacros() else installMacros() end
     elseif cmd == "panel" then
         if ns.panel and ns.panel.toggle then ns.panel.toggle() else say("the panel is not loaded; restart the game once after updating.") end
     elseif cmd == "probe" then
@@ -2500,6 +2640,7 @@ local function handleSlash(msg)
         print("  /aic panel      open or close your companion panel (also the minimap button)")
         print("  /aic reminder on|off  remind me to load new advice after /aic save")
         print("  /aic updates full|quick  how much each automatic update checks (also Settings on the panel)")
+        print("  /aic macros     install your plan's macros (named AIC ...); /aic macros remove deletes them")
         print("  /aic sort debug what the bag sort found, and why it last stopped")
     end
 end
@@ -2667,6 +2808,7 @@ local REFRESH_EVENTS = {
     "SPELLS_CHANGED", "CHARACTER_POINTS_CHANGED", "HEARTHSTONE_BOUND",
     "PLAYER_XP_UPDATE", "ZONE_CHANGED", "ZONE_CHANGED_INDOORS", "UPDATE_FACTION",
     "TRAIT_CONFIG_UPDATED", "QUEST_DATA_LOAD_RESULT", "PLAYER_UPDATE_RESTING", "QUEST_TURNED_IN", "QUEST_ACCEPTED",
+    "UPDATE_MACROS",
 }
 
 frame:SetScript("OnEvent", function(_, event, ...)

@@ -41,7 +41,7 @@ def q(s):
     s = s.encode("ascii", "ignore").decode().replace("|", "/")  # the game treats | as a formatting escape
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
 PLAN_KEYS = ["headline", "headlineShort", "next", "questing", "professions", "gear", "talents", "bags", "blindspots",
-             "suggestedTalents", "basedOn", "upgrades", "checked"]
+             "suggestedTalents", "basedOn", "upgrades", "checked", "macros"]
 # What a quick automatic update covered (issue #67); a step may name its area so the panel can grey it.
 AREAS = ["quests", "gear", "bags", "professions", "talents", "goals"]
 def check_checked(cname, c):
@@ -88,6 +88,40 @@ def check_upgrades(cname, u):
                     bad("%s in %s must be text of 1 to %d characters" % (k, slot, n))
             if o.get("from") not in UPGRADE_FROM: bad("\"from\" in %s must be one of %s" % (slot, ", ".join(sorted(UPGRADE_FROM))))
             if o.get("tag") not in TAGS: bad("\"tag\" in %s must be one of %s" % (slot, ", ".join(sorted(TAGS))))
+# Macros the add-on installs with /aic macros (issue #74): character macros named "AIC ...", using only
+# these commands, so a macro casts, uses or targets and can never run code.
+MACRO_COMMANDS = {"cast", "use", "castsequence", "startattack", "stopattack", "petattack", "petfollow", "petpassive",
+                  "petdefensive", "cleartarget", "focus", "stopmacro", "stopcasting", "dismount", "equip"}
+def macro_line_ok(line):
+    word = line.split()[0].lower()
+    if word == "#showtooltip": return True
+    cmd = word[1:] if word.startswith("/") else None
+    return cmd is not None and (cmd in MACRO_COMMANDS or cmd.startswith("target"))
+def check_macros(cname, ms):
+    """[{name, body, why}]: 1 to 30 macros. Returns them with each body as its list of lines."""
+    def bad(why):
+        sys.exit("bad \"macros\" for %s: %s. Use [{\"name\": \"AIC ...\" (at most 16 characters), \"body\": \"macro text, "
+                 "at most 255 characters\", \"why\": \"at most 80 characters\"}]; lines may start only with #showtooltip, "
+                 "/%s or /target..." % (cname, why, ", /".join(sorted(MACRO_COMMANDS))))
+    if not isinstance(ms, list) or not 1 <= len(ms) <= 30: bad("not a list of one to 30 macros")
+    out, seen = [], set()
+    for m in ms:
+        if not isinstance(m, dict) or set(m) != {"name", "body", "why"}: bad("each macro needs exactly name, body and why")
+        name, body, why = m["name"], m["body"], m["why"]
+        if not all(isinstance(x, str) for x in (name, body, why)): bad("name, body and why are text")
+        label = name if isinstance(name, str) else "?"
+        if not (name.startswith("AIC ") and len(name) <= 16 and name.isascii() and "|" not in name and name.strip() == name):
+            bad("%r: a name starts with \"AIC \" and has at most 16 plain characters" % label)
+        if name in seen: bad("%r appears twice" % name)
+        seen.add(name)
+        if len(body) > 255 or not body.isascii() or "|" in body: bad("%s: the body has at most 255 plain characters, no |" % name)
+        lines = [l.strip() for l in body.replace("\r", "").split("\n") if l.strip()]
+        if not lines: bad("%s has an empty body" % name)
+        for l in lines:
+            if not macro_line_ok(l): bad("%s: the line %r is not allowed" % (name, l))
+        if not 0 < len(why.strip()) <= 80: bad("%s: why needs 1 to 80 characters" % name)
+        out.append({"name": name, "lines": lines, "why": why})
+    return out
 def lua(v, indent="    "):
     """A JSON value as a Lua literal. Strings go through q(), so they are plain ASCII."""
     if isinstance(v, bool): return "true" if v else "false"
@@ -151,6 +185,7 @@ for cname, c in d.get("characters", {}).items():
                      "\"<snapshot.takenAtText>\"}" % cname)
     if "upgrades" in p: check_upgrades(cname, p["upgrades"])
     if "checked" in p: check_checked(cname, p["checked"])
+    if "macros" in p: p["macros"] = check_macros(cname, p["macros"])
     check_areas(cname, [p.get("next"), p.get("questing")])
     if "suggestedTalents" in p:   # the companion's main and second talent tree, while the player has not chosen
         st = p["suggestedTalents"]
