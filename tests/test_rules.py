@@ -576,8 +576,14 @@ class Ammunition(unittest.TestCase):
 
     def test_ammo_for_a_weapon_the_class_cannot_use_is_sold(self):
         bullets = item("Heavy Shot", type="Projectile", subType="Bullet", count=200)
-        a = advice(character("HUNTER", 29, weapons=("Bows",), equipment=[BOW], bags=[bullets]))["Heavy Shot"]
+        a = advice(character("MAGE", 29, weapons=("Staves",), equipment=[STAFF], bags=[bullets]))["Heavy Shot"]
         self.assertEqual(a[:2], ("sell", "For a weapon you can't use."))
+
+    def test_ammo_for_a_weapon_the_class_can_still_learn_gets_no_advice(self):
+        """Issue #76: a Hunter without Guns can learn it from a weapon master, so bullets are not proven useless."""
+        bullets = item("Heavy Shot", type="Projectile", subType="Bullet", count=200)
+        out = advice(character("HUNTER", 29, weapons=("Bows",), equipment=[BOW], bags=[bullets]))
+        self.assertNotIn("Heavy Shot", out)
 
     def test_no_ranged_weapon_equipped_means_no_advice(self):
         self.assertNotIn("Razor Arrow", self.hunter([self.arrows()], ranged={"equipSlot": "INVTYPE_HEAD"}))
@@ -784,3 +790,92 @@ class CategoryIsNeverProof(unittest.TestCase):
 
     def test_hunter_with_a_gun(self):
         self.check("HUNTER", ("Bows", "Guns", "One-Handed Axes"), [GUN])
+
+
+def weapon(name, sub, dps, slot="INVTYPE_RANGED", *stats, **kw):
+    return item(name, type="Weapon", subType=sub, equipSlot=slot,
+                tooltip=["(%s damage per second)" % dps] + list(stats), **kw)
+
+
+class WeaponSkills(unittest.TestCase):
+    """Issue #76: a weapon whose skill the class can learn is compared with the weapon worn; one the class can
+    never use says so."""
+
+    def hunter(self, worn_dps, it, level=30, worn_stats=()):
+        gun = weapon("Old Gun", "Guns", worn_dps, "INVTYPE_RANGEDRIGHT", *worn_stats)
+        return one("HUNTER", level, it, weapons=("Guns", "Daggers"), armor=("Leather",), equipment=[gun])
+
+    def test_better_weapon_with_a_learnable_skill_is_kept_to_learn(self):
+        a = self.hunter("14.0", weapon("Heavy Crossbow", "Crossbows", "15.4"))
+        self.assertEqual(a[:2], ("carry", "Learn Crossbows, then equip: 15.4 vs 14.0 DPS."))
+
+    def test_worse_weapon_with_a_learnable_skill_is_sold(self):
+        a = self.hunter("16.6", weapon("Heavy Crossbow", "Crossbows", "15.4"))
+        self.assertIn(a[0], SOLD)
+        self.assertEqual(a[1], "Your gun is better: 16.6 vs 15.4 DPS.")
+
+    def test_weapon_the_class_can_never_use_says_so(self):
+        bow = weapon("Short Bow", "Bows", "9.0")
+        a = one("PALADIN", 30, bow, weapons=("Two-Handed Maces",), armor=("Mail",),
+                equipment=[weapon("Old Mace", "Two-Handed Maces", "12.0", "INVTYPE_2HWEAPON")])
+        self.assertIn(a[0], SOLD)
+        self.assertEqual(a[1], "Paladins can't use bows.")
+
+    def test_caster_with_a_weapon_it_can_never_use(self):
+        a = one("MAGE", 30, weapon("Big Axe", "Two-Handed Axes", "20.0", "INVTYPE_2HWEAPON"), equipment=[STAFF])
+        self.assertEqual(a[1], "Mages can't use two-handed axes.")
+
+    def test_caster_with_a_learnable_weapon_gets_no_advice(self):
+        """Casters choose weapons for stats, so a sword a Mage could learn is not judged by damage."""
+        self.assertIsNone(one("MAGE", 30, weapon("Blade", "One-Handed Swords", "20.0", "INVTYPE_WEAPON"),
+                              equipment=[STAFF]))
+
+    def test_forever_rogue_can_learn_one_handed_axes(self):
+        """Forever lets Rogues learn One-Handed Axes. The longer note does not fit, so the shorter one is used."""
+        dagger = weapon("Old Dagger", "Daggers", "8.0", "INVTYPE_WEAPON")
+        a = one("ROGUE", 30, weapon("Hatchet", "One-Handed Axes", "11.5", "INVTYPE_WEAPON"),
+                weapons=("Daggers",), armor=("Leather",), equipment=[dagger])
+        self.assertEqual(a[:2], ("carry", "Learn One-Handed Axes first: 11.5 vs 8.0 DPS."))
+
+    def test_polearms_are_learned_at_level_20(self):
+        a = one("WARRIOR", 15, weapon("Pike", "Polearms", "14.0", "INVTYPE_2HWEAPON"),
+                weapons=("Two-Handed Swords",), armor=("Mail",),
+                equipment=[weapon("Old Sword", "Two-Handed Swords", "9.0", "INVTYPE_2HWEAPON")])
+        self.assertEqual(a[:2], ("carry", "Learn Polearms; equip at level 20."))
+
+    def test_learnable_weapon_for_an_empty_slot(self):
+        a = one("HUNTER", 30, weapon("Heavy Crossbow", "Crossbows", "15.4"), weapons=("Daggers",),
+                armor=("Leather",))
+        self.assertEqual(a[:2], ("carry", "Learn Crossbows; that slot is empty."))
+
+    def test_more_damage_but_fewer_useful_stats_gets_no_advice(self):
+        """Stats a Hunter wants cannot be weighed against damage without a source, so a trade-off stays silent."""
+        a = self.hunter("14.0", weapon("Heavy Crossbow", "Crossbows", "15.4"), worn_stats=("+5 Agility",))
+        self.assertIsNone(a)
+
+    def test_more_damage_and_at_least_the_same_stats_is_better(self):
+        a = self.hunter("14.0", weapon("Heavy Crossbow", "Crossbows", "15.4", "INVTYPE_RANGED", "+6 Agility"),
+                        worn_stats=("+5 Agility",))
+        self.assertEqual(a[0], "carry")
+
+    def test_less_damage_but_more_useful_stats_gets_no_advice(self):
+        self.assertIsNone(self.hunter("16.6", weapon("Heavy Crossbow", "Crossbows", "15.4", "INVTYPE_RANGED",
+                                                      "+8 Agility")))
+
+    def test_attack_power_equip_line_counts_as_a_stat(self):
+        a = self.hunter("14.0", weapon("Heavy Crossbow", "Crossbows", "15.4", "INVTYPE_RANGED",
+                                       "Equip: +12 Attack Power."), worn_stats=("Equip: +10 Attack Power.",))
+        self.assertEqual(a[0], "carry")
+
+    def test_unknown_effect_gets_no_advice(self):
+        self.assertIsNone(self.hunter("14.0", weapon("Heavy Crossbow", "Crossbows", "15.4", "INVTYPE_RANGED",
+                                                      "Chance on hit: Slows the target.")))
+
+    def test_known_skill_with_a_stat_trade_off_gets_no_advice(self):
+        """The same proof applies to a weapon the character can already use."""
+        a = self.hunter("14.0", weapon("New Gun", "Guns", "15.4", "INVTYPE_RANGEDRIGHT"), worn_stats=("+5 Agility",))
+        self.assertIsNone(a)
+
+    def test_known_skill_still_compares_damage(self):
+        a = self.hunter("14.0", weapon("New Gun", "Guns", "15.4", "INVTYPE_RANGEDRIGHT"))
+        self.assertEqual(a[:2], ("equip", "15.4 DPS vs 14.0 equipped."))

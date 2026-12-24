@@ -34,6 +34,43 @@ local NO_MANA = { WARRIOR = true, ROGUE = true }
 local CLOTH_ONLY = { MAGE = true, PRIEST = true, WARLOCK = true }
 local WEAPON_DPS_CLASSES = { WARRIOR = true, ROGUE = true, HUNTER = true, PALADIN = true }
 local ARMOR_KINDS = { Cloth = 1, Leather = 2, Mail = 3, Plate = 4 }
+-- The weapon skills each class can learn from a weapon master in Forever. Source: the Forever client table
+-- SkillRaceClassInfo, build 1.60.1.70862 (read through wago.tools), as tabulated in
+-- github.com/Huijting/MidnightHelper docs/forever/FOREVER_WEAPON_MASTERS_2026-11-10.md, section 3; it agrees with
+-- Warcraft Tavern's Forever weapon-trainers guide. Forever differs from the original game: Rogues learn
+-- One-Handed Axes, Shamans Two-Handed Axes and Maces, Druids Polearms. Refresh after a game patch.
+local W, P, H, RO, PR, SH, M, WL, D = "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST", "SHAMAN", "MAGE", "WARLOCK", "DRUID"
+local function classes(...)
+    local t = {}
+    for _, c in ipairs({ ... }) do t[c] = true end
+    return t
+end
+local CLASS_WEAPONS = {
+    ["One-Handed Axes"] = classes(W, P, H, RO, SH),
+    ["Two-Handed Axes"] = classes(W, P, H, SH),
+    ["One-Handed Maces"] = classes(W, P, RO, PR, SH, D),
+    ["Two-Handed Maces"] = classes(W, P, SH, D),
+    ["One-Handed Swords"] = classes(W, P, H, RO, M, WL),
+    ["Two-Handed Swords"] = classes(W, P, H),
+    ["Polearms"] = classes(W, P, H, D),
+    ["Staves"] = classes(W, H, PR, SH, M, WL, D),
+    ["Daggers"] = classes(W, H, RO, PR, SH, M, WL, D),
+    ["Fist Weapons"] = classes(W, H, RO, SH, D),
+    ["Bows"] = classes(W, H, RO),
+    ["Crossbows"] = classes(W, H, RO),
+    ["Guns"] = classes(W, H, RO),
+    ["Thrown"] = classes(W, H, RO),
+    ["Wands"] = classes(PR, M, WL),
+}
+-- Weapon masters teach every skill from level 1, except Polearms.
+local LEARN_LEVEL = { Polearms = 20 }
+-- What to call a worn weapon in a note: "Your gun is better".
+local WEAPON_WORD = {
+    Bows = "bow", Crossbows = "crossbow", Guns = "gun", Thrown = "thrown weapon", Wands = "wand", Daggers = "dagger",
+    ["Fist Weapons"] = "fist weapon", ["One-Handed Axes"] = "axe", ["Two-Handed Axes"] = "axe",
+    ["One-Handed Maces"] = "mace", ["Two-Handed Maces"] = "mace", ["One-Handed Swords"] = "sword",
+    ["Two-Handed Swords"] = "sword", Polearms = "polearm", Staves = "staff",
+}
 local KEEP_FOOD = 20
 -- Food, drink, potions and bandages restoring less than this share of the character's maximum health or mana
 -- are not worth carrying.
@@ -349,6 +386,38 @@ local function className(ctx)
     return c
 end
 
+-- The first note that fits the tooltip.
+local function firstFit(...)
+    local last
+    for _, text in ipairs({ ... }) do
+        if #text <= MAX_NOTE then return text end
+        last = text
+    end
+    return fitNote(last)
+end
+
+-- A weapon's stats the class gets something from, by name and amount; nil when it has an effect that cannot be
+-- counted ("Chance on hit:", an "Equip:" line other than plain Attack Power, a "Use:" line).
+local function weaponStats(ctx, item)
+    local useless = USELESS_STATS[ctx.class or ""] or {}
+    local out = {}
+    for _, line in ipairs(list(item.tooltip)) do
+        if type(line) == "string" then
+            local n, stat = line:match("^%+(%d+) (%a[%a ]*)$")
+            if not n then
+                n = line:match("^Equip: %+(%d+) Attack Power%.?$") or line:match("^Equip: Increases attack power by (%d+)%.?$")
+                stat = n and "Attack Power"
+            end
+            if n then
+                if not useless[stat] then out[stat] = (out[stat] or 0) + tonumber(n) end
+            elseif line:find("^Equip:") or line:find("^Chance on hit:") or line:find("^Use:") then
+                return nil
+            end
+        end
+    end
+    return out
+end
+
 local function hasConsumer(profs, kinds)
     for _, p in ipairs(kinds) do if profs[p] then return p end end
 end
@@ -388,6 +457,7 @@ local function gearRule(ctx, item)
     end
     if slot == "INVTYPE_AMMO" or slot == "INVTYPE_QUIVER" then return nil end
     if item.type ~= "Armor" and item.type ~= "Weapon" then return nil end
+    local learn   -- a weapon skill the character must learn first
     -- can this character use it?
     if item.type == "Armor" and ARMOR_KINDS[sub] and slot ~= "INVTYPE_CLOAK" then
         if ctx.armor then
@@ -405,25 +475,63 @@ local function gearRule(ctx, item)
         if not ctx.armor["Shield"] and not ctx.armor["Shields"] then return dispose(ctx, item, "You can't use shields.") end
     elseif item.type == "Weapon" then
         if not ctx.weapons then return nil end
-        if not ctx.weapons[sub] then return dispose(ctx, item, "You have no " .. sub .. " skill.") end
+        if not ctx.weapons[sub] then
+            local can = CLASS_WEAPONS[sub]
+            if not can or not ctx.class then return nil end   -- unknown weapon kind or class: cannot be sure
+            if not can[ctx.class] then
+                local what = sub == "Thrown" and "thrown weapons" or sub:lower()
+                return dispose(ctx, item, className(ctx) .. "s can't use " .. what .. ".")
+            end
+            learn = sub   -- the class can learn it from a weapon master
+        end
         if not WEAPON_DPS_CLASSES[ctx.class or ""] then return nil end   -- casters choose weapons for stats, not damage
     end
     local need = tonumber(item.requiredLevel) or 0
     local worn = ctx.equipped[slotGroup(slot)]
     if item.type == "Weapon" then
-        local dps = tonumber((tipFind(item, "%(([%d%.]+) damage per second%)")))
+        local ds = tipFind(item, "%(([%d%.]+) damage per second%)")
+        local dps = tonumber(ds)
         if not dps then return nil end
+        local stats = weaponStats(ctx, item)
+        if not stats then return nil end
+        if learn then need = math.max(need, LEARN_LEVEL[learn] or 0) end
         if not worn or #worn == 0 then
+            if learn then
+                if need > ctx.level then return "carry", firstFit("Learn " .. learn .. "; equip at level " .. need .. "."), "gear" end
+                return "carry", firstFit("Learn " .. learn .. "; that slot is empty.", "Learn " .. learn .. " first."), "gear"
+            end
             if need > ctx.level then return "carry", "Equip at level " .. need .. "; that slot is empty.", "gear" end
             return "equip", "That weapon slot is empty.", "gear"
         end
-        local wdps = tonumber((tipFind(worn[1], "%(([%d%.]+) damage per second%)")))
+        local ws = tipFind(worn[1], "%(([%d%.]+) damage per second%)")
+        local wdps = tonumber(ws)
         if not wdps then return nil end
-        if dps > wdps then
-            if need > ctx.level then return "carry", "Equip at level " .. need .. ": " .. dps .. " DPS vs " .. wdps .. ".", "gear" end
-            return "equip", dps .. " DPS vs " .. wdps .. " equipped.", "gear"
+        local wstats = weaponStats(ctx, worn[1])
+        if not wstats then return nil end
+        -- damage alone decides only when the stats agree: better needs more damage and no stat lower; worse needs
+        -- no more damage and no stat higher. A trade-off cannot be weighed, so it stays silent.
+        local more, less = false, false
+        for k, v in pairs(stats) do if v > (wstats[k] or 0) then more = true elseif v < (wstats[k] or 0) then less = true end end
+        for k, v in pairs(wstats) do if not stats[k] and v > 0 then less = true end end
+        if dps > wdps and not less then
+            if learn then
+                if need > ctx.level then return "carry", firstFit("Learn " .. learn .. "; equip at level " .. need .. "."), "gear" end
+                return "carry", firstFit("Learn " .. learn .. ", then equip: " .. ds .. " vs " .. ws .. " DPS.",
+                    "Learn " .. learn .. " first: " .. ds .. " vs " .. ws .. " DPS.",
+                    "Learn " .. learn .. ", then equip it."), "gear"
+            end
+            if need > ctx.level then return "carry", "Equip at level " .. need .. ": " .. ds .. " DPS vs " .. ws .. ".", "gear" end
+            return "equip", ds .. " DPS vs " .. ws .. " equipped.", "gear"
         end
-        return dispose(ctx, item, dps .. " DPS vs " .. wdps .. " equipped.")
+        if dps <= wdps and not more then
+            if learn then
+                local word = WEAPON_WORD[worn[1].subType or ""] or "weapon"
+                return dispose(ctx, item, firstFit("Your " .. word .. " is better: " .. ws .. " vs " .. ds .. " DPS.",
+                    "Yours is better: " .. ws .. " vs " .. ds .. " DPS.", "The weapon you wear is better."))
+            end
+            return dispose(ctx, item, ds .. " DPS vs " .. ws .. " equipped.")
+        end
+        return nil
     end
     -- armor: its stats must suit the class before anything else is compared
     local any, useful, bad, unknown = statsFor(ctx, item)
@@ -631,7 +739,14 @@ local function ammoRule(ctx, item)
     if not ctx.weapons then return nil end
     local sub = item.subType or ""
     local fits = (sub == "Arrow" and (ctx.weapons["Bows"] or ctx.weapons["Crossbows"])) or (sub == "Bullet" and ctx.weapons["Guns"])
-    if not fits then return dispose(ctx, item, "For a weapon you can't use.") end
+    if not fits then
+        -- a class that can still learn a weapon for it at a weapon master: not proven useless
+        local learnable = sub == "Arrow" and { "Bows", "Crossbows" } or sub == "Bullet" and { "Guns" } or {}
+        for _, w in ipairs(learnable) do
+            if not ctx.class or CLASS_WEAPONS[w][ctx.class] then return nil end
+        end
+        return dispose(ctx, item, "For a weapon you can't use.")
+    end
     if not ctx.ranged then return nil end
     local takes = (ctx.ranged == "Guns" and "Bullet") or ((ctx.ranged == "Bows" or ctx.ranged == "Crossbows") and "Arrow") or nil
     if takes ~= sub then
