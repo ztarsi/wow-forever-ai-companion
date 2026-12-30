@@ -5,7 +5,7 @@
 
 local ADDON_NAME, ns = ...
 ns = type(ns) == "table" and ns or {}
-local VERSION = "0.23.1"
+local VERSION = "0.23.2"
 local PREFIX = "|cff66ccffAI Companion|r: "
 
 local DB            -- AICompanionDB once loaded
@@ -133,6 +133,54 @@ end
 -- Snapshot sections
 -------------------------------------------------------------------------------
 
+
+-- What the pet knows, from its own spell book (issue #78): name, rank, and autocast "on" or "off"
+-- when the ability allows it. nil when the spell book cannot be read, so nothing claims what it lacks.
+local function petKnows()
+    local sb = C_SpellBook
+    if not sb or not sb.HasPetSpells then return nil end
+    local n = try(sb.HasPetSpells)
+    if type(n) ~= "number" or isSecret(n) or n < 1 then return nil end
+    local bank = (Enum and Enum.SpellBookSpellBank and Enum.SpellBookSpellBank.Pet) or 1
+    local knows = {}
+    for i = 1, math.min(n, 60) do
+        local info = sb.GetSpellBookItemInfo and try(sb.GetSpellBookItemInfo, i, bank)
+        if type(info) == "table" and type(info.name) == "string" and not isSecret(info.name) then
+            local k = { name = info.name, spellID = info.spellID }
+            if type(info.subName) == "string" and info.subName ~= "" then k.rank = info.subName end
+            if info.isPassive == true then k.passive = true end
+            local allowed, on
+            if sb.GetSpellBookItemAutoCast then allowed, on = try(sb.GetSpellBookItemAutoCast, i, bank) end
+            if allowed == true then k.autocast = on == true and "on" or "off" end
+            knows[#knows + 1] = k
+        end
+    end
+    if #knows == 0 then return nil end
+    return clean(knows)
+end
+
+local HAPPINESS = { "unhappy", "content", "happy" }
+
+-- The pet's level, family, happiness, loyalty, experience, training points and abilities (issue #78).
+local function petDetails()
+    local p = { name = try(UnitName, "pet"), level = try(UnitLevel, "pet"), family = try(UnitCreatureFamily, "pet") }
+    local happy, damage, rate
+    if C_PetInfo and C_PetInfo.GetPetHappiness then happy, damage, rate = try(C_PetInfo.GetPetHappiness) end
+    if happy == nil and GetPetHappiness then happy, damage, rate = try(GetPetHappiness) end
+    if type(happy) == "number" and not isSecret(happy) then
+        p.happiness, p.happinessText, p.damagePercent, p.loyaltyRate = happy, HAPPINESS[happy], damage, rate
+    end
+    if C_PetInfo and C_PetInfo.GetPetLoyalty then p.loyalty = try(C_PetInfo.GetPetLoyalty) end
+    if GetPetExperience then p.xp, p.xpNext = try(GetPetExperience) end
+    local total, used
+    if C_PetInfo and C_PetInfo.GetPetTrainingPoints then total, used = try(C_PetInfo.GetPetTrainingPoints) end
+    if type(total) == "number" and type(used) == "number" and not isSecret(total) and not isSecret(used) then
+        p.pointsTotal, p.pointsUsed, p.pointsAvailable = total, used, total - used
+    end
+    p.knows = petKnows()
+    return clean(p)
+end
+
 local function scanCharacter()
     local c = {}
     c.name = UnitName("player")
@@ -172,14 +220,7 @@ local function scanCharacter()
     c.dodgeChance = try(GetDodgeChance)
     c.unspentTalentPoints = pack(try(UnitCharacterPoints, "player"))
     c.isDead = try(UnitIsDeadOrGhost, "player")
-    if try(UnitExists, "pet") then
-        c.pet = {
-            name = UnitName("pet"),
-            level = try(UnitLevel, "pet"),
-            family = try(UnitCreatureFamily, "pet"),
-            happiness = pack(try(GetPetHappiness)),
-        }
-    end
+    if try(UnitExists, "pet") then c.pet = petDetails() end
     return c
 end
 
@@ -888,16 +929,29 @@ local function captureTrainer()
     if kind == PET then
         local abilities = {}
         for i = 1, n do
-            local name, rank, status = try(GetTrainerServiceInfo, i)
+            -- Forever's order, as its own trainer window reads it: name, status, icon, level, rank (issue #78).
+            local name, status, _, level, rank = try(GetTrainerServiceInfo, i)
             if type(name) == "string" then
+                if type(rank) ~= "string" or rank == "" then rank = nil end
                 abilities[#abilities + 1] = { name = name, rank = rank, status = status,
-                    cost = (try(GetTrainerServiceCost, i)), level = try(GetTrainerServiceLevelReq, i) }
+                    cost = (try(GetTrainerServiceCost, i)), level = try(GetTrainerServiceLevelReq, i) or level }
             end
+        end
+        -- Which of the window's boxes are ticked: with "used" off, ranks the pet has are not listed.
+        local shows
+        if GetTrainerServiceTypeFilter then
+            shows = {}
+            for _, k in ipairs({ "available", "unavailable", "used" }) do
+                local on = try(GetTrainerServiceTypeFilter, k)
+                if type(on) == "boolean" then shows[k] = on end
+            end
+            if next(shows) == nil then shows = nil end
         end
         local total, used
         if C_PetInfo then total, used = try(C_PetInfo.GetPetTrainingPoints) end
         local pt = { seenAtText = date("%Y-%m-%d %H:%M:%S"), costIn = "training points",
-                     pet = try(UnitExists, "pet") and try(UnitName, "pet") or nil, abilities = abilities }
+                     pet = try(UnitExists, "pet") and try(UnitName, "pet") or nil, abilities = abilities,
+                     shows = shows, known = try(UnitExists, "pet") and petKnows() or nil }
         if type(total) == "number" and type(used) == "number" and not isSecret(total) and not isSecret(used) then
             pt.pointsTotal, pt.pointsUsed, pt.pointsAvailable = total, used, total - used
         end

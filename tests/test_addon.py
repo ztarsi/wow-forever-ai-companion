@@ -1014,6 +1014,67 @@ class PetTraining(GameTest):
         self.open_window(g, None, [{"name": "Something", "rank": "", "cost": 1, "level": 1}])
         self.assertNotIn("General Goods Vendor", self.store(g).get("trainers") or {})
 
+    def test_fields_in_forevers_order(self):
+        """Issue #78: Forever returns name, status, icon, level, rank. The rank text is kept and
+        the status is the game's word, never the icon number."""
+        w = W.world()
+        w["pet"] = "Wolfie"
+        g = self.game(w)
+        self.open_window(g, 3, [{"name": "Bite", "rank": "Rank 4", "cost": 12, "level": 24, "icon": 132278}])
+        a = self.store(g)["petTraining"]["abilities"][0]
+        self.assertEqual((a["name"], a["rank"], a["status"], a["level"]), ("Bite", "Rank 4", "available", 24))
+        self.assertNotIn(132278, a.values())
+
+    def test_window_filters_are_recorded(self):
+        """Whether the window hides ranks the pet already has (its "used" box) is recorded, so an
+        absent rank is never read as one the pet lacks."""
+        w = W.world()
+        w["pet"] = "Wolfie"
+        w["trainerFilters"] = {"used": False}
+        g = self.game(w)
+        self.open_window(g, 3, PET_SERVICES)
+        self.assertEqual(self.store(g)["petTraining"]["shows"],
+                         {"available": True, "unavailable": True, "used": False})
+
+    def test_what_the_pet_knows(self):
+        """Issue #78: what the pet knows comes from its own spell book, with rank and autocast, and
+        the snapshot keeps its level, family, happiness, loyalty, experience and training points."""
+        w = W.world()
+        w["pet"] = "Wolfie"
+        w["petTraining"] = {"total": 120, "used": 85}
+        w["petInfo"] = {"level": 24, "family": "Wolf", "happiness": 3, "damagePercent": 125, "loyaltyRate": 1,
+                        "loyalty": "Loyal", "xp": 1200, "xpNext": 5000,
+                        "spells": [{"name": "Growl", "rank": "Rank 4", "spellID": 14921,
+                                    "autocastAllowed": True, "autocastOn": True},
+                                   {"name": "Bite", "rank": "Rank 3", "spellID": 17255,
+                                    "autocastAllowed": True, "autocastOn": False},
+                                   {"name": "Natural Armor", "rank": "Rank 2", "spellID": 24547, "passive": True}]}
+        g = self.game(w)
+        g.slash("/aic")
+        pet = g.db()["characters"]["Testchar@Testrealm"]["snapshot"]["character"]["pet"]
+        self.assertEqual((pet["name"], pet["level"], pet["family"], pet["loyalty"]), ("Wolfie", 24, "Wolf", "Loyal"))
+        self.assertEqual((pet["happiness"], pet["happinessText"], pet["damagePercent"]), (3, "happy", 125))
+        self.assertEqual((pet["xp"], pet["xpNext"]), (1200, 5000))
+        self.assertEqual((pet["pointsTotal"], pet["pointsUsed"], pet["pointsAvailable"]), (120, 85, 35))
+        self.assertEqual([(k["name"], k["rank"], k.get("autocast"), k.get("passive")) for k in pet["knows"]],
+                         [("Growl", "Rank 4", "on", None), ("Bite", "Rank 3", "off", None),
+                          ("Natural Armor", "Rank 2", None, True)])
+        self.open_window(g, 3, PET_SERVICES)
+        self.assertEqual([k["name"] for k in self.store(g)["petTraining"]["known"]], ["Growl", "Bite", "Natural Armor"])
+
+    def test_unreadable_spell_book_says_nothing(self):
+        """When the spell book cannot be read, nothing claims what the pet knows or lacks."""
+        w = W.world()
+        w["pet"] = "Wolfie"
+        w["petInfo"] = {"level": 24, "noSpellBook": True}
+        g = self.game(w)
+        g.slash("/aic")
+        pet = g.db()["characters"]["Testchar@Testrealm"]["snapshot"]["character"]["pet"]
+        self.assertEqual(pet["level"], 24)
+        self.assertNotIn("knows", pet)
+        self.open_window(g, 3, PET_SERVICES)
+        self.assertNotIn("known", self.store(g)["petTraining"])
+
     def test_reaches_disk(self):
         w = W.world()
         w["pet"] = "Wolfie"

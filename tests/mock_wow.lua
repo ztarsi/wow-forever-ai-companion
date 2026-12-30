@@ -576,7 +576,10 @@ C_SpecializationInfo = {
 function UnitRace(unit) if unit == "player" then return C.race, C.race end end
 function UnitFactionGroup(unit) if unit == "player" then return C.faction, C.faction end end
 function UnitSex(unit) if unit == "player" then return C.sex end end
-function UnitLevel(unit) if unit == "player" then return C.level end end
+function UnitLevel(unit)
+    if unit == "player" then return C.level end
+    if unit == "pet" and W.pet ~= nil then return (W.petInfo or {}).level end
+end
 function UnitHealthMax(unit) if unit == "player" then return C.healthMax end end
 function UnitPowerMax(unit) if unit == "player" then return C.powerMax end end
 function UnitPowerType(unit) if unit == "player" and C.powerMax then return 0, "MANA" end end
@@ -880,15 +883,57 @@ end
 
 local function TW() return W.trainerWindow end
 function GetNumTrainerServices() return TW() and #TW().services or 0 end
+-- Forever's order, as its own trainer window reads it (Blizzard_TrainerUI, Mainline): name, status
+-- (available, unavailable or used), icon, required level, rank text, category (issue #78).
 function GetTrainerServiceInfo(i)
     local s = TW() and TW().services[i]
-    if s then return s.name, s.rank, s.category or "available", false end
+    if s then return s.name, s.category or "available", s.icon or 135130, s.level, s.rank or "", "" end
+end
+-- The window's own filter boxes; W.trainerFilters = { used = false } hides what is already known.
+function GetTrainerServiceTypeFilter(kind)
+    local f = W.trainerFilters or {}
+    if f[kind] == nil then return true end
+    return f[kind]
 end
 function GetTrainerServiceCost(i) local s = TW() and TW().services[i] return s and s.cost end
 function GetTrainerServiceLevelReq(i) local s = TW() and TW().services[i] return s and s.level end
 function GetTrainerServiceSkillReq() return nil end
 C_Trainer = { GetTrainerType = function() return TW() and TW().type end }
-C_PetInfo = { GetPetTrainingPoints = function() if W.petTraining then return W.petTraining.total, W.petTraining.used end end }
+-- The pet (issue #78). W.pet is its name; W.petInfo = { level, family, happiness, damagePercent, loyaltyRate,
+-- loyalty, xp, xpNext, spells = { { name, rank, spellID, passive, autocastAllowed, autocastOn } } }.
+-- W.petInfo.noSpellBook = true: the pet spell book cannot be read.
+local function PI() return W.pet ~= nil and (W.petInfo or {}) or nil end
+C_PetInfo = {
+    GetPetTrainingPoints = function() if W.petTraining then return W.petTraining.total, W.petTraining.used end end,
+    GetPetHappiness = function()
+        local p = PI()
+        if p and p.happiness then return p.happiness, p.damagePercent or 100, p.loyaltyRate or 0 end
+    end,
+    GetPetLoyalty = function() local p = PI() return p and p.loyalty end,
+}
+function GetPetExperience() local p = PI() if p and p.xp then return p.xp, p.xpNext end end
+function UnitCreatureFamily(unit) local p = unit == "pet" and PI() return p and p.family end
+local PET_BANK = 1
+local function petSpell(i, bank)
+    local p = PI()
+    if bank ~= PET_BANK or not p or p.noSpellBook then return nil end
+    return (p.spells or {})[i]
+end
+C_SpellBook = {
+    HasPetSpells = function()
+        local p = PI()
+        if not p or p.noSpellBook or not p.spells or #p.spells == 0 then return nil end
+        return #p.spells, "PET"
+    end,
+    GetSpellBookItemInfo = function(i, bank)
+        local s = petSpell(i, bank)
+        if s then return { name = s.name, subName = s.rank or "", spellID = s.spellID, isPassive = s.passive == true, itemType = 3, actionID = i } end
+    end,
+    GetSpellBookItemAutoCast = function(i, bank)
+        local s = petSpell(i, bank)
+        if s then return s.autocastAllowed == true, s.autocastOn == true end
+    end,
+}
 
 -------------------------------------------------------------------------------
 -- Trade skill window (only while open)
